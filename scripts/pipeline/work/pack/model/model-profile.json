@@ -1,0 +1,61 @@
+{
+  "version": "approved-v5",
+  "approval_date": "2026-10-20",
+  "scope": "Approved head/chest/shoulder appearance and screen size for clip 3; reuse as series baseline, not approval of a new film.",
+  "head_radius": 0.215,
+  "head_width_scale": 0.9,
+  "torso_width": 0.49,
+  "shoulder_pivot": 0.325,
+  "upper_arm_width": 0.16,
+  "dimensions": {
+    "head": [
+      0.387,
+      0.387,
+      0.43
+    ],
+    "torso": [
+      0.49,
+      0.23,
+      0.65
+    ],
+    "upper_arm": [
+      0.16,
+      0.18,
+      0.36
+    ],
+    "forearm": [
+      0.14,
+      0.17,
+      0.36
+    ],
+    "thigh": [
+      0.19,
+      0.22,
+      0.43
+    ],
+    "shin": [
+      0.17,
+      0.2,
+      0.52
+    ]
+  },
+  "shoulder_drop": 0.045,
+  "hip_offset": 0.115,
+  "ratios": {
+    "head_width_over_height": 0.9,
+    "torso_width_over_head_width": 1.2661498708010335,
+    "shoulder_outer_width_over_head_width": 2.0930232558139537
+  },
+  "unverified_by_new_bust_reference": [
+    "torso full length",
+    "forearm length",
+    "thigh length",
+    "shin length",
+    "standing head count"
+  ],
+  "coordinates": {
+    "up": "+Z",
+    "front": "-Y"
+  },
+  "new_clip_scale_policy": "Use uniform actor scale based on source; do not inherit clip 3 actor scale factors automatically."
+}

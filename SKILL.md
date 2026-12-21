@@ -1,0 +1,118 @@
+---
+name: hybrid-previz
+description: Route 1 hybrid 3D blockout (white-model / 白模) workflow: run local CV/3D math extraction (0 LLM tokens) to produce smoothed camera, human pose, and scene/prop reference JSONs, then write a clean Blender build.py from those JSONs + key source frames, verify with strict 3-role QA (visual/geometry/lead), and render final 1080p deliverables. Portable across Antigravity, Codex, and Claude Code with zero hardcoded paths or environment variables.
+---
+
+# Hybrid Previz Workflow (`hybrid-previz`)
+
+> **Core principle**: Local CV/3D scripts compute **precise mathematical reference JSONs only** (never use rigid scene templates like `generate_build.py`). The coding agent reads the JSONs + key source frames to write a clean `build.py`, then completes strict 3-role independent QA (`visual` / `geometry` / `lead`) before final 1080p rendering.
+
+## Prerequisites (No Hardcoded Paths)
+
+Every path and runtime option is resolved dynamically in this order:
+**CLI flag > optional environment variable > auto-detection on `PATH` / relative directory**.
+
+| Purpose | CLI Flag | Optional Env Var | Auto-Detect Fallback |
+| --- | --- | --- | --- |
+| Extractor Python interpreter | `--python` | `LOCAL_BAIMO_PYTHON` | `python3` / `python` on `PATH` |
+| Model cache dir (HF/Torch/YOLO) | `--cache-dir` | `HF_HOME` / `TORCH_HOME` / `YOLO_CONFIG_DIR` | Library default cache locations |
+| Blender executable | `--blender` | `WHITE_BLENDER` / `BLENDER` | `blender` / `blender-launcher` on `PATH` |
+| Shared GPU lock root | `--lock-dir` | `BAIMO_WORK_ROOT` | `<job>/..` |
+| Delivery output directory | `--delivery-root` | `BAIMO_DELIVERY_ROOT` | `<job>/../delivery` |
+
+This package is **fully self-contained**: both the 4 `extract_*.py` scripts (`scripts/extract/`) and the Blender pipeline scripts, QA prompts, and mannequin assets (`scripts/pipeline/`) are bundled inside — neither `LOCAL_BAIMO_ROOT` nor `BAIMO_PIPELINE_SCRIPTS` is needed. On first run, the Python interpreter used for extraction needs `torch`, `ultralytics`, `transformers`, `scipy`, `opencv-python`, and `pillow`.
+
+Required input files inside `<job>`:
+- `frames/` (sequential JPG frames `0000.jpg`, ...)
+- `source.json` (**UTF-8 without BOM**)
+- `incoming/01_original.mp4`, `original.m4a`, `reference_*.jpg`, `reference_camera.json` (as required by your downstream pipeline)
+
+> **Hard constraint**: Never run `generate_build.py` to produce rigid template scenes, and never copy model weights, caches, or `.venv` into the skill package.
+
+---
+
+## First-Time Setup (Dependency Check & Model Download)
+
+Before the first run on a new machine, verify external tools/packages and pre-download the 5 extraction model weights (~0.95 GB total, not bundled in this skill):
+
+```bash
+# 1. Check Blender, ffmpeg, ffprobe, Python packages, and CUDA
+python scripts/setup_check.py
+
+# 2. Pre-download all 5 model weights (yolo11m-pose, yolo11m, Depth-Anything-V2-Small, Grounding-DINO-tiny, SAM2.1-hiera-tiny)
+python scripts/setup_check.py --download-models
+
+# Optional: store weights in a custom directory
+python scripts/setup_check.py --download-models --cache-dir "<path-to-model-cache>"
+```
+
+If HuggingFace downloads are slow on your network, set your preferred mirror via `HF_ENDPOINT` in your shell before running `--download-models`.
+
+---
+
+## Workflow (5 Steps)
+
+### 1. Prepare Isolated `<job>` Directory
+Keep deterministic source data isolated from older jobs. Ensure `source.json` has **no UTF-8 BOM**.
+
+### 2. Local CV/3D Math Extraction (0 LLM tokens)
+Run the portable wrapper from this skill directory (cross-platform Python recommended; works in bash, zsh, and PowerShell):
+
+```bash
+# Cross-platform (recommended for Claude Code / Codex / Antigravity)
+python scripts/extract_refs.py --job "<abs-path-to-job>"
+
+# With explicit overrides (optional)
+python scripts/extract_refs.py \
+  --job "<abs-path-to-job>" \
+  --python "<path-to-extractor-python>" \
+  --cache-dir "<optional-model-cache-dir>"
+```
+
+On Windows PowerShell, you may also use:
+```powershell
+& "<skill-dir>/scripts/extract_refs.ps1" -Job "<abs-path-to-job>"
+```
+
+It runs **only** these 4 scripts sequentially (one process at a time, freeing VRAM after each step):
+1. `extract_camera.py` (CPU optical flow + SVD)
+2. `extract_humans.py` (YOLO11m-pose + ByteTrack + Gaussian smoothing + tracklet stitching)
+3. `extract_scene.py` (Depth Anything V2 Small FP16 + YOLO11m)
+4. `extract_props_sam2.py` (Grounding DINO tiny + SAM2.1 hiera tiny)
+
+Validated outputs in `<job>`:
+- `_local_camera.json` — focal length & smoothed rotations (static tripod shots auto-locked `static_locked=True`).
+- `_local_humans.json` — per-frame keypoints, `size`, `body_yaw`/`head_yaw`, `seated`, `walking`/`walk_mag`.
+- `_local_scene.json` — scene type, floor height, doorway/carpet cues, open-vocab props.
+
+### 3. Write Clean `build.py` & Render Preview
+1. Read [scripts/pipeline/prompts/build.md](scripts/pipeline/prompts/build.md), [scripts/pipeline/prompts/验收基线.md](scripts/pipeline/prompts/验收基线.md), and [references/hard-redlines.md](references/hard-redlines.md).
+2. Visually inspect key source frames for every shot (for long shots `>= 100` frames, inspect **start / 1/4 / mid / 3/4 / end**).
+3. Write `<job>/build.py` using the 3 reference JSONs + visual inspection (do not copy rigid templates).
+4. Execute `build` and `preview` using the portable pipeline wrapper (do **not** use `uv run`):
+
+```bash
+python scripts/route1_pipeline.py build "<abs-path-to-job>"
+python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers 2
+```
+
+### 4. Independent 3-Role Strict QA (`visual` / `geometry` / `lead`)
+- Each role must pass `quality.review(Path(job), role, data) == True` and bind the latest `project_sha256` / `preview_sha256` / `audit_sha256`.
+- `visual` must output per-shot `"action": "pass" | "patch" | "rebuild_shot"`.
+- `lead` must score **all four** dimensions (`motion` / `framing` / `camera` / `physics`) `>= 90` before setting `passed: true`.
+- Enforce all hard redlines in [references/hard-redlines.md](references/hard-redlines.md).
+- For an optional token-saving local pre-check setup, see [references/lite-variant.md](references/lite-variant.md).
+
+### 5. Final 1080p Render & Delivery
+```bash
+python scripts/route1_pipeline.py final "<abs-path-to-job>" --workers 2
+python scripts/route1_pipeline.py publish "<abs-path-to-job>" --delivery-root "<abs-path-to-delivery>"
+```
+
+---
+
+## Concurrency & Resource Guidance (Single-GPU Workstation)
+
+- **Extraction**: Run **1 job at a time** when sharing a GPU with a local VLM (~3–4.5 GB VRAM peak in `extract_props_sam2.py`, FP32). Without a resident VLM, 2–3 concurrent runs are safe only if host RAM allows (~2–3.5 GB RAM each).
+- **Blender OptiX rendering**: `route1_pipeline.py` serializes GPU renders with `_gpu.lock`. Keep **1 job on the GPU** with `--workers 2`.
+- **Agent code-writing / QA**: 3–4 concurrent jobs is the typical sweet spot depending on API rate limits.

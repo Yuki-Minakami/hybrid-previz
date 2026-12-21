@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.pt
+*.safetensors
+.venv/
+cache/
+tmp/
+_gpu.lock
+.DS_Store
+Thumbs.db
