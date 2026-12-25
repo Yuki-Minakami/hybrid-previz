@@ -93,7 +93,7 @@ Validated outputs in `<job>`:
 
 ```bash
 python scripts/route1_pipeline.py build "<abs-path-to-job>"
-python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers 2
+python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers auto
 ```
 
 ### 4. Independent 3-Role Strict QA (`visual` / `geometry` / `lead`)
@@ -105,14 +105,22 @@ python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers 2
 
 ### 5. Final 1080p Render & Delivery
 ```bash
-python scripts/route1_pipeline.py final "<abs-path-to-job>" --workers 2
+python scripts/route1_pipeline.py final "<abs-path-to-job>" --workers auto
 python scripts/route1_pipeline.py publish "<abs-path-to-job>" --delivery-root "<abs-path-to-delivery>"
 ```
 
 ---
 
-## Concurrency & Resource Guidance (Single-GPU Workstation)
+## Dynamic Hardware-Aware Concurrency (Maximize Safe Throughput)
 
-- **Extraction**: Run **1 job at a time** when sharing a GPU with a local VLM (~3–4.5 GB VRAM peak in `extract_props_sam2.py`, FP32). Without a resident VLM, 2–3 concurrent runs are safe only if host RAM allows (~2–3.5 GB RAM each).
-- **Blender OptiX rendering**: `route1_pipeline.py` serializes GPU renders with `_gpu.lock`. Keep **1 job on the GPU** with `--workers 2`.
-- **Agent code-writing / QA**: 3–4 concurrent jobs is the typical sweet spot depending on API rate limits.
+Before launching a batch or scaling up concurrent jobs, **always probe the live hardware environment** (CPU cores/utilization, RAM usage, GPU VRAM & utilization) and maximize concurrency safely from actual headroom rather than using fixed guesses:
+
+```bash
+python scripts/hardware_probe.py --json
+```
+
+Use its `recommendations` to drive concurrency across each stage, and **re-probe between batch waves** when load changes (e.g. a local VLM starts/stops or another job finishes):
+
+- **Extraction (`extract_concurrency`)**: Scales with per-GPU free VRAM (vs ~4.5 GB FP32 SAM2 peak + reserve), live GPU utilization, usable RAM (~3.5 GB/job), and free CPU cores. Automatically drops to `1` when sharing a GPU with a resident local VLM or when GPU utilization `>= 85%`, and scales up aggressively when GPU/RAM/CPU are idle.
+- **Blender OptiX rendering (`render_gpu_jobs` / `render_workers_per_gpu`)**: `route1_pipeline.py` serializes GPU renders per `_gpu.lock` and defaults to `--workers auto`, which invokes `hardware_probe.py` at launch to pick `1–4` workers based on live VRAM, GPU utilization, RAM, and CPU headroom.
+- **Agent code-writing / QA (`agent_qa_concurrency`)**: Scales up dynamically to the maximum safe count supported by live free CPU cores and usable RAM (respecting API rate limits). Keep pipelining: overlap extraction, `build.py` authoring/QA, and GPU rendering across different jobs to keep hardware busy.

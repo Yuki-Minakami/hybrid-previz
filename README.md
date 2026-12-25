@@ -27,6 +27,7 @@ hybrid-previz/
 │   └── lite-variant.md               # Optional local VLM pre-check variant
 └── scripts/
     ├── setup_check.py                # Check external deps & pre-download ~0.95 GB model weights
+    ├── hardware_probe.py             # Live CPU/RAM/GPU probe & max safe concurrency planner
     ├── extract_refs.py               # Cross-platform CV/3D reference extractor runner
     ├── extract_refs.ps1              # Windows PowerShell convenience wrapper
     ├── route1_pipeline.py            # Portable build / preview / final / publish runner
@@ -121,27 +122,32 @@ python scripts/extract_refs.py --job "<abs-path-to-job>"
 # 2. Agent reads _local_camera.json, _local_humans.json, _local_scene.json
 #    + key source frames and writes <job>/build.py
 
-# 3. Build scene & render preview
+# 3. Build scene & render preview (--workers auto probes live GPU/CPU/RAM)
 python scripts/route1_pipeline.py build "<abs-path-to-job>"
-python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers 2
+python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers auto
 
 # 4. Run independent 3-role QA (visual / geometry / lead, all >= 90)
 #    Enforce references/hard-redlines.md (max 2 patch rounds per shot before rebuild_shot)
 
 # 5. Final 1080p OptiX render & delivery package
-python scripts/route1_pipeline.py final "<abs-path-to-job>" --workers 2
+python scripts/route1_pipeline.py final "<abs-path-to-job>" --workers auto
 python scripts/route1_pipeline.py publish "<abs-path-to-job>" --delivery-root "<delivery-dir>"
 ```
 
 ---
 
-## Concurrency & Hardware Notes
+## Dynamic Hardware-Aware Concurrency
 
-On a single-GPU workstation (e.g. 8C/16T CPU, 32 GB RAM, 32 GB VRAM):
+Instead of fixed concurrency numbers, probe live CPU, RAM, and GPU VRAM/utilization before launching batches:
 
-- **Extraction (`extract_refs.py`)**: Runs 4 separate sequential Python processes; VRAM is freed between steps. Peak is ~3–4.5 GB VRAM and ~2–3.5 GB RAM (`extract_props_sam2.py` in FP32). Keep **1 job at a time** if sharing the GPU with a local VLM; 2–3 jobs if GPU and RAM are free.
-- **Blender rendering (`route1_pipeline.py`)**: Serialized via `_gpu.lock` so only **1 job uses OptiX at a time** (`--workers 2`).
-- **Agent coding / QA**: **3–4 concurrent jobs** is typically optimal depending on API rate limits.
+```bash
+python scripts/hardware_probe.py          # Human-readable report
+python scripts/hardware_probe.py --json   # Machine-readable recommendations
+```
+
+- **Extraction (`extract_concurrency`)**: Scales up to the max safe count supported by per-GPU free VRAM (~4.5 GB peak/job), live GPU util, usable RAM (~3.5 GB/job), and free CPU cores (automatically throttles to `1` when sharing a GPU with a local VLM or at `>= 85%` GPU util).
+- **Blender rendering (`route1_pipeline.py --workers auto`)**: Automatically invokes `hardware_probe.py` to select `1–4` OptiX workers per GPU lock based on live VRAM, GPU util, RAM, and CPU headroom.
+- **Agent coding / QA (`agent_qa_concurrency`)**: Scales dynamically with live free CPU cores and RAM headroom (within API rate limits). Re-probe between batch waves as load changes.
 
 See [references/lite-variant.md](references/lite-variant.md) if you want to offload `visual` / `geometry` pre-checks to a local VLM.
 

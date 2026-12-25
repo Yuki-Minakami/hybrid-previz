@@ -327,6 +327,27 @@ def cmd_publish(job: Path, delivery_root: Path, w, quality):
     print(f"PUBLISHED {dest} | size={dest.stat().st_size/1024/1024:.1f}MB | sha256={h}", flush=True)
 
 
+def resolve_workers(raw: str) -> int:
+    text = str(raw).strip().lower()
+    if text == "auto":
+        try:
+            scripts_root = str(Path(__file__).resolve().parent)
+            if scripts_root not in sys.path:
+                sys.path.insert(0, scripts_root)
+            import hardware_probe
+            report = hardware_probe.probe_all()
+            w_count = int(report["recommendations"]["render_workers_per_gpu"])
+            print(f"[auto-workers] GPU/CPU/RAM probe selected --workers {w_count}", flush=True)
+            return max(1, w_count)
+        except Exception as exc:
+            print(f"[auto-workers] probe failed ({exc}); falling back to --workers 2", flush=True)
+            return 2
+    val = int(text)
+    if val < 1:
+        raise ValueError(f"--workers must be >= 1 or 'auto', got {raw!r}")
+    return val
+
+
 def add_common_args(p: argparse.ArgumentParser):
     p.add_argument("job", type=Path)
     p.add_argument("--blender", default=None, help="Blender executable (or WHITE_BLENDER / BLENDER / PATH)")
@@ -339,10 +360,10 @@ def main():
     add_common_args(sub.add_parser("build"))
     pr = sub.add_parser("preview")
     add_common_args(pr)
-    pr.add_argument("--workers", type=int, default=2)
+    pr.add_argument("--workers", default="auto", help="Worker count integer or 'auto' (hardware_probe)")
     fn = sub.add_parser("final")
     add_common_args(fn)
-    fn.add_argument("--workers", type=int, default=2)
+    fn.add_argument("--workers", default="auto", help="Worker count integer or 'auto' (hardware_probe)")
     pb = sub.add_parser("publish")
     add_common_args(pb)
     pb.add_argument("--delivery-root", default=None, help="Delivery output directory (or BAIMO_DELIVERY_ROOT)")
@@ -357,9 +378,9 @@ def main():
     if args.cmd == "build":
         cmd_build(job, blender_exe, lock_dir, w)
     elif args.cmd == "preview":
-        cmd_preview(job, blender_exe, lock_dir, args.workers, w, quality, compose_preview)
+        cmd_preview(job, blender_exe, lock_dir, resolve_workers(args.workers), w, quality, compose_preview)
     elif args.cmd == "final":
-        cmd_final(job, lock_dir, args.workers, w, quality, package_final)
+        cmd_final(job, lock_dir, resolve_workers(args.workers), w, quality, package_final)
     elif args.cmd == "publish":
         delivery_root = Path(
             args.delivery_root or os.environ.get("BAIMO_DELIVERY_ROOT") or (job.parent / "delivery")

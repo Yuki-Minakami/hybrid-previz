@@ -28,6 +28,7 @@ hybrid-previz/
 │   └── lite-variant.md               # 可选：本地 VLM 预检省 token 变体（路线 1-Lite）
 └── scripts/
     ├── setup_check.py                # 检查外部依赖并预下载约 0.95 GB 模型权重
+    ├── hardware_probe.py             # 实时探测 CPU/RAM/GPU 利用率并计算最大安全并发数
     ├── extract_refs.py               # 跨平台本地 CV/3D 参考 JSON 提取入口
     ├── extract_refs.ps1              # Windows PowerShell 快捷封装
     ├── route1_pipeline.py            # 可移植的 build / preview / final / publish 运行器
@@ -122,15 +123,15 @@ python scripts/extract_refs.py --job "<job绝对路径>"
 # 2. Agent 读取 _local_camera.json / _local_humans.json / _local_scene.json
 #    以及关键源视频帧，编写干净的 <job>/build.py
 
-# 3. 构建 Blender 场景并渲染预览
+# 3. 构建 Blender 场景并渲染预览（--workers auto 自动按实时 GPU/CPU/RAM 调并发）
 python scripts/route1_pipeline.py build "<job绝对路径>"
-python scripts/route1_pipeline.py preview "<job绝对路径>" --workers 2
+python scripts/route1_pipeline.py preview "<job绝对路径>" --workers auto
 
 # 4. 独立三角色严格质检（visual / geometry / lead，lead 四项均需 >= 90）
 #    严格执行 references/hard-redlines.md（单镜头最多 2 轮 patch，否则升级 rebuild_shot）
 
 # 5. 最终 1080p OptiX 渲染并打包交付
-python scripts/route1_pipeline.py final "<job绝对路径>" --workers 2
+python scripts/route1_pipeline.py final "<job绝对路径>" --workers auto
 python scripts/route1_pipeline.py publish "<job绝对路径>" --delivery-root "<交付目录绝对路径>"
 ```
 
@@ -143,13 +144,18 @@ python scripts/route1_pipeline.py publish "<job绝对路径>" --delivery-root "<
 
 ---
 
-## 并发与硬件建议（单卡工作站）
+## 动态硬件感知与最大并发
 
-以 8C/16T CPU、32 GB 内存、32 GB 显存单卡机器为例：
+不再写死并发数。运行批量任务前，Skill 会自动探测当前宿主机实时 CPU 核心/利用率、内存剩余与占用率、GPU 显存与利用率，并据此最大化安全并发：
 
-- **本地提取（`extract_refs.py`）**：依次启动 4 个独立 Python 进程，每步结束后释放显存。峰值约 3–4.5 GB 显存、2–3.5 GB 内存（`extract_props_sam2.py` 为 FP32）。若与本地 VLM 共享显存，请保持 **1 个任务串行**；显存和内存空闲时可并发 **2–3 个**。
-- **Blender OptiX 渲染（`route1_pipeline.py`）**：通过 `_gpu.lock` 自动串行化，GPU 上同时只跑 **1 个渲染任务**（`--workers 2`）。
-- **Agent 编写代码 / 质检**：根据 API 速率限制，**3–4 个任务并发**通常是最佳甜点。
+```bash
+python scripts/hardware_probe.py          # 人类可读报告
+python scripts/hardware_probe.py --json   # 供 Agent / 脚本直接解析的 JSON
+```
+
+- **本地提取（`extract_concurrency`）**：按每张 GPU 可用显存（按 FP32 SAM2 峰值约 4.5 GB/任务预留安全边际）、实时 GPU 利用率、可用内存（约 3.5 GB/任务）与空闲 CPU 核心数自动拉满并发；若检测到与本地 VLM 共享显存或 GPU 利用率 `>= 85%`，会自动回落到 `1`。
+- **Blender OptiX 渲染（`route1_pipeline.py --workers auto`）**：通过 `_gpu.lock` 按 GPU 串行化，默认 `--workers auto` 在启动时调用 `hardware_probe.py`，按实时显存/GPU 利用率/内存/CPU 自动选择 `1–4` 个 worker。
+- **Agent 编写代码 / 质检（`agent_qa_concurrency`）**：按当前空闲 CPU 与可用内存自动扩展并发上限（同时受 API 速率限制约束），并在批次推进过程中按需重新探测。
 
 如需把 `visual` / `geometry` 预检卸载到本地 VLM 以节省云端 token，请参阅 [references/lite-variant.md](references/lite-variant.md)。
 
