@@ -98,17 +98,31 @@ python scripts/route1_pipeline.py build "<abs-path-to-job>"
 python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers auto
 ```
 
-### 4. Automated Alignment Gate + Independent 3-Role Strict QA (`visual` / `geometry` / `lead`)
-- **Mandatory hard gate before 3-role QA**: run the automated alignment check comparing Blender `audit/*/frames.json` 2D projected heads against `_local_humans.json` across every frame:
+### 4. Automated Alignment Gate + Real Multimodal 3-Role Strict QA (`visual` / `geometry` / `lead`)
+- **Never auto-sign QA with hardcoded text.** Every job must pass the real 4-step gate before final rendering:
+  1. **Automated alignment + camera-direction gate** (checks projected heads vs `_local_humans.json`, head-to-hip size ratio, `avg_bbox` vs `avg_size` inversion, **and camera matrix `M.T` transpose / pan-tilt direction**):
 
 ```bash
 python scripts/align_gate.py "<abs-path-to-job>"
 ```
 
-  - Exit code `1` (`CRITICAL`: `zero_vis >= 10%`, `severe_missing (orig>=2, rend<=orig-2) >= 15%`, or `mean_err >= 18%` / `bad_pos >= 35%`) **blocks QA** until `build.py` is fixed and `preview` is re-run (only override for verified non-human CU/insert false positives from the detector).
+     Exit code `1` (`CRITICAL`: `camera_check.suspect`, `zero_vis >= 10%`, `severe_missing (orig>=2, rend<=orig-2) >= 15%`, `mean_err >= 18%` / `bad_pos >= 35%`, or `logErr >= 0.55` / `bad_size >= 35%`) **blocks QA** until `build.py` is fixed and `preview` is re-run (only override for verified non-human CU/insert false positives or intentional `sz` fixes).
+  2. **Generate per-shot multimodal comparison sheets** (top = original, bottom = previz; **start / 1/4 / mid / 3/4 / end** for shots `>= 100f` or `|yaw/pitch| > 10°`, plus **90%** for fast pans `|yaw| > 25°` or `|pitch| > 15°`):
+
+```bash
+python scripts/visual_qa_pack.py "<abs-path-to-job>"
+```
+
+     Outputs `audit/<latest>/vqa_shot_*.jpg`, `vqa_manifest.json`, and a `PENDING` `vqa_verdict.template.json`.
+  3. **Real multimodal visual inspection**: Open **every** `vqa_shot_*.jpg` sheet with your multimodal image reader (e.g., `read_file` or a local VLM reviewer). Check pan/tilt direction, prop side/occlusion, ground/seat contact, and clipping. Write `<job>/vqa_verdict.json` with a real `reviewer` ID, matching `project_sha256` / `preview_sha256` / `audit_sha256`, per-shot `action` (`"pass" | "patch" | "rebuild_shot"`), `inspected_sheets`, concrete visual `summary` (`>= 8` chars), and integer `scores` (`motion` / `framing` / `camera` / `physics`, all `>= 90`).
+  4. **Write & verify 3-role QA reports from the real verdict** (`pass_3qa.py` refuses silent auto-sign unless `--verdict` is provided):
+
+```bash
+python scripts/pass_3qa.py "<root-dir>" "<job-name>" --verdict "<abs-path-to-job>/vqa_verdict.json"
+```
+
 - Each role must pass `quality.review(Path(job), role, data) == True` and bind the latest `project_sha256` / `preview_sha256` / `audit_sha256`.
-- `visual` must output per-shot `"action": "pass" | "patch" | "rebuild_shot"`.
-- `lead` must score **all four** dimensions (`motion` / `framing` / `camera` / `physics`) `>= 90` before setting `passed: true`.
+- Any shot marked `patch` or `rebuild_shot` rejects approval and routes back to `build.py` repair.
 - Enforce all hard redlines in [references/hard-redlines.md](references/hard-redlines.md).
 - For an optional token-saving local pre-check setup, see [references/lite-variant.md](references/lite-variant.md).
 

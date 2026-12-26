@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -244,11 +245,40 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     overall_mean_size_err = (sum(size_err_samples) / len(size_err_samples)) if size_err_samples else 0.0
     size_inversions = _detect_bbox_size_inversions(hum)
 
+    # Camera matrix transpose / inverted pan-tilt check (core.optical applies M.T internally)
+    cam_check: dict[str, Any] = {
+        "has_transpose": True,
+        "max_yaw": 0.0,
+        "max_pitch": 0.0,
+        "max_span": 0.0,
+        "suspect": False,
+    }
+    cam_path = job / "_local_camera.json"
+    if build_path.exists() and cam_path.exists():
+        raw_lines = [ln.split("#")[0].strip() for ln in build_path.read_text(encoding="utf-8", errors="replace").splitlines()]
+        code_body = "\n".join(ln for ln in raw_lines if ln)
+        has_t = bool(re.search(r"\.T\b|transpose\(|zip\(\*", code_body))
+        cam_j = _load_json(cam_path)
+        max_yaw = max((abs(float(sh.get("yaw_span_deg", 0) or 0)) for sh in cam_j.get("shots", [])), default=0.0)
+        max_pitch = max((abs(float(sh.get("pitch_span_deg", 0) or 0)) for sh in cam_j.get("shots", [])), default=0.0)
+        max_span = max(max_yaw, max_pitch)
+        cam_check = {
+            "has_transpose": has_t,
+            "max_yaw": round(max_yaw, 1),
+            "max_pitch": round(max_pitch, 1),
+            "max_span": round(max_span, 1),
+            "suspect": (not has_t and max_span >= 5.0),
+        }
+
     # Classification
     reasons: list[str] = []
     severity = "OK"
+    if cam_check["suspect"]:
+        severity = "CRITICAL"
+        reasons.append(f"相机矩阵疑似未转置(最大摇移={cam_check['max_span']:.1f}°)")
     if frames_with_orig == 0:
-        severity = "NO_ACTORS"
+        if severity == "OK":
+            severity = "NO_ACTORS"
     else:
         if zero_vis_ratio >= 0.10:
             severity = "CRITICAL"
@@ -263,6 +293,9 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             severity = "CRITICAL"
             reasons.append(f"头身比例严重失真=logErr {overall_mean_size_err:.2f}(坏帧{bad_size_ratio*100:.0f}%)")
         if severity != "CRITICAL":
+            if not cam_check["has_transpose"] and cam_check["max_span"] >= 1.5:
+                severity = "WARN"
+                reasons.append(f"相机矩阵未转置(小幅摇移={cam_check['max_span']:.1f}°)")
             if sev_miss_ratio >= 0.05 or zero_vis_ratio >= 0.03:
                 severity = "WARN"
                 reasons.append(f"局部缺人(少>=2:{severe_missing_frames},全丢:{zero_vis_frames})")
@@ -283,6 +316,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         job=job.name,
         status=severity,
         uses_local_humans=uses_local_humans,
+        camera_check=cam_check,
         total_frames=total_frames,
         frames_with_orig=frames_with_orig,
         zero_vis_frames=zero_vis_frames,
