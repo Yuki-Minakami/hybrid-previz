@@ -88,7 +88,9 @@ Validated outputs in `<job>`:
 ### 3. Write Clean `build.py` & Render Preview
 1. Read [scripts/pipeline/prompts/build.md](scripts/pipeline/prompts/build.md), [scripts/pipeline/prompts/验收基线.md](scripts/pipeline/prompts/验收基线.md), and [references/hard-redlines.md](references/hard-redlines.md).
 2. Visually inspect key source frames for every shot (for long shots `>= 100` frames, inspect **start / 1/4 / mid / 3/4 / end**).
-3. Write `<job>/build.py` using the 3 reference JSONs + visual inspection (do not copy rigid templates).
+3. Write `<job>/build.py` using the 3 reference JSONs + visual inspection (do not copy rigid templates). **Mandatory actor-staging rules**:
+   - Load and bind `_local_humans.json` directly (never substitute pure hand-guessed 3D coordinates or truncated `active` windows).
+   - Call per-actor visibility windowing (`key_actor_window`) **after** `key_stage_visibility(g)` so stage-level keyframes do not overwrite actor active ranges.
 4. Execute `build` and `preview` using the portable pipeline wrapper (do **not** use `uv run`):
 
 ```bash
@@ -96,7 +98,14 @@ python scripts/route1_pipeline.py build "<abs-path-to-job>"
 python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers auto
 ```
 
-### 4. Independent 3-Role Strict QA (`visual` / `geometry` / `lead`)
+### 4. Automated Alignment Gate + Independent 3-Role Strict QA (`visual` / `geometry` / `lead`)
+- **Mandatory hard gate before 3-role QA**: run the automated alignment check comparing Blender `audit/*/frames.json` 2D projected heads against `_local_humans.json` across every frame:
+
+```bash
+python scripts/align_gate.py "<abs-path-to-job>"
+```
+
+  - Exit code `1` (`CRITICAL`: `zero_vis >= 10%`, `severe_missing (orig>=2, rend<=orig-2) >= 15%`, or `mean_err >= 18%` / `bad_pos >= 35%`) **blocks QA** until `build.py` is fixed and `preview` is re-run (only override for verified non-human CU/insert false positives from the detector).
 - Each role must pass `quality.review(Path(job), role, data) == True` and bind the latest `project_sha256` / `preview_sha256` / `audit_sha256`.
 - `visual` must output per-shot `"action": "pass" | "patch" | "rebuild_shot"`.
 - `lead` must score **all four** dimensions (`motion` / `framing` / `camera` / `physics`) `>= 90` before setting `passed: true`.
