@@ -42,30 +42,96 @@ def _orig_heads_by_frame(hum: dict[str, Any]) -> dict[int, list[tuple[float, flo
 
 
 def _match_error(orig: list[tuple[float, float, float, str]],
-                 rend: list[tuple[float, float, str]]) -> tuple[int, float, float]:
+                 rend: list[tuple[float, float, float, str]]) -> tuple[int, float, float, list[float]]:
     """Greedy nearest-neighbor match in [0..1] frame space.
-    Returns (matched_count, mean_dist, max_dist).
+    Returns (matched_count, mean_dist, max_dist, size_log_errs).
+    `rend` elements are (rx, ry, rend_span, name) where rend_span is normalized head-to-hip span.
     """
     if not orig or not rend:
-        return 0, 1.0, 1.0
+        return 0, 1.0, 1.0, []
     used = set()
     dists = []
-    for ox, oy, _osz, _oid in orig:
+    size_log_errs = []
+    for ox, oy, osz, _oid in orig:
         best_j = -1
         best_d = 9e9
-        for j, (rx, ry, _rid) in enumerate(rend):
+        best_span = 0.0
+        for j, (rx, ry, rspan, _rid) in enumerate(rend):
             if j in used:
                 continue
             d = math.hypot(ox - rx, oy - ry)
             if d < best_d:
                 best_d = d
                 best_j = j
+                best_span = rspan
         if best_j >= 0:
             used.add(best_j)
             dists.append(best_d)
+            # In canonical 16:9 coords, expected head-to-hip vertical span ~ 1.75 * (sz / CANON_W) * (CANON_W / CANON_H)
+            # = 1.75 * sz / CANON_H. Check log ratio against baseline 1.75 (calibrated empirically).
+            if osz > 0.02 and best_span > 0.02:
+                exp_span = osz * (CANON_W / CANON_H) * 1.75
+                if exp_span > 0.02:
+                    size_log_errs.append(abs(math.log(best_span / exp_span)))
     if not dists:
-        return 0, 1.0, 1.0
-    return len(dists), sum(dists) / len(dists), max(dists)
+        return 0, 1.0, 1.0, []
+    return len(dists), sum(dists) / len(dists), max(dists), size_log_errs
+
+
+def _detect_bbox_size_inversions(hum: dict[str, Any]) -> list[dict[str, Any]]:
+    """Detect shots where _local_humans.json avg_bbox clearly says Actor A is larger/closer
+    than Actor B, yet head-width avg_size (which drives core.animated depth!) is inverted
+    (smaller for A than B) — the exact root cause seen on 796 f80-f90.
+    """
+    inversions: list[dict[str, Any]] = []
+    for shot in hum.get("shots", []):
+        actors = shot.get("actors", [])
+        if len(actors) < 2:
+            continue
+        parsed = []
+        for a in actors:
+            bb = a.get("avg_bbox")
+            asz = float(a.get("avg_size") or 0.0)
+            act = a.get("active") or [0, 0]
+            dur = max(0, int(act[1]) - int(act[0]) + 1)
+            if not isinstance(bb, (list, tuple)) or len(bb) < 4 or asz <= 1.0 or dur < 15:
+                continue
+            bw = max(1.0, float(bb[2]) - float(bb[0]))
+            bh = max(1.0, float(bb[3]) - float(bb[1]))
+            # Skip tiny background noise tracks (<50px tall)
+            if bh < 50.0:
+                continue
+            parsed.append((str(a.get("id", "?")), str(a.get("color", "")), asz, bw, bh, int(act[0]), int(act[1])))
+        for i in range(len(parsed)):
+            for j in range(i + 1, len(parsed)):
+                id_a, col_a, sz_a, bw_a, bh_a, lo_a, hi_a = parsed[i]
+                id_b, col_b, sz_b, bw_b, bh_b, lo_b, hi_b = parsed[j]
+                # Require temporal overlap >= 15 frames
+                ov = min(hi_a, hi_b) - max(lo_a, lo_b) + 1
+                if ov < 15:
+                    continue
+                # Compare bbox height & width: if A is substantially bigger in bbox area/height/width
+                # yet sz_a < sz_b * 0.92, depth order is inverted!
+                area_ratio = (bw_a * bh_a) / (bw_b * bh_b)
+                h_ratio = bh_a / bh_b
+                sz_ratio = sz_a / sz_b
+                if (area_ratio >= 1.75 and h_ratio >= 1.20 and sz_ratio <= 0.92) or (
+                    area_ratio <= 1.0 / 1.75 and h_ratio <= 1.0 / 1.20 and sz_ratio >= 1.0 / 0.92
+                ):
+                    big_id, big_col, big_sz, big_bw, big_bh = (id_a, col_a, sz_a, bw_a, bh_a) if area_ratio > 1 else (id_b, col_b, sz_b, bw_b, bh_b)
+                    sm_id, sm_col, sm_sz, sm_bw, sm_bh = (id_b, col_b, sz_b, bw_b, bh_b) if area_ratio > 1 else (id_a, col_a, sz_a, bw_a, bh_a)
+                    inversions.append(dict(
+                        shot=int(shot.get("index", -1)),
+                        overlap_frames=ov,
+                        larger_actor=f"{big_id}({big_col})",
+                        larger_bbox=[round(big_bw, 1), round(big_bh, 1)],
+                        larger_sz=round(big_sz, 1),
+                        smaller_actor=f"{sm_id}({sm_col})",
+                        smaller_bbox=[round(sm_bw, 1), round(sm_bh, 1)],
+                        smaller_sz=round(sm_sz, 1),
+                        area_ratio=round(max(area_ratio, 1.0 / area_ratio), 2),
+                    ))
+    return inversions
 
 
 def evaluate_job(job: Path) -> dict[str, Any]:
@@ -101,6 +167,8 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     any_missing_frames = 0       # orig >= 1, rend < orig
     bad_pos_frames = 0           # matched mean head dist > 0.14
     dist_samples: list[float] = []
+    size_err_samples: list[float] = []
+    bad_size_frames = 0          # frame has |log(rend_span / exp_span)| > 0.45 (~1.57x off)
     worst_frames: list[dict[str, Any]] = []
 
     for r in rows:
@@ -113,7 +181,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         frames_with_orig += 1
 
         actors = r.get("actors", r.get("projected", {}))
-        rend: list[tuple[float, float, str]] = []
+        rend: list[tuple[float, float, float, str]] = []
         if isinstance(actors, dict):
             for aname, kps in actors.items():
                 if not isinstance(kps, dict):
@@ -122,7 +190,11 @@ def evaluate_job(job: Path) -> dict[str, Any]:
                 if isinstance(hp, (list, tuple)) and len(hp) >= 2:
                     rx, ry = float(hp[0]), float(hp[1])
                     if -0.02 <= rx <= 1.02 and -0.02 <= ry <= 1.02:
-                        rend.append((rx, ry, aname))
+                        hip = kps.get("hip")
+                        rspan = 0.0
+                        if isinstance(hip, (list, tuple)) and len(hip) >= 2:
+                            rspan = abs(float(hip[1]) - ry)
+                        rend.append((rx, ry, rspan, aname))
 
         n_o, n_r = len(orig), len(rend)
         if n_r == 0:
@@ -132,11 +204,16 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         if n_o >= 2 and n_r <= n_o - 2:
             severe_missing_frames += 1
 
-        _, mean_d, max_d = _match_error(orig, rend)
+        _, mean_d, max_d, s_errs = _match_error(orig, rend)
         if n_r > 0:
             dist_samples.append(mean_d)
         if mean_d > 0.14 and n_r > 0:
             bad_pos_frames += 1
+        if s_errs:
+            mean_se = sum(s_errs) / len(s_errs)
+            size_err_samples.append(mean_se)
+            if mean_se > 0.45:
+                bad_size_frames += 1
 
         # Score badness for worst frame capture
         miss_pen = max(0, n_o - n_r) * 0.35
@@ -162,7 +239,10 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     sev_miss_ratio = severe_missing_frames / denom
     any_miss_ratio = any_missing_frames / denom
     bad_pos_ratio = bad_pos_frames / denom
+    bad_size_ratio = bad_size_frames / denom
     overall_mean_err = (sum(dist_samples) / len(dist_samples)) if dist_samples else 0.0
+    overall_mean_size_err = (sum(size_err_samples) / len(size_err_samples)) if size_err_samples else 0.0
+    size_inversions = _detect_bbox_size_inversions(hum)
 
     # Classification
     reasons: list[str] = []
@@ -179,6 +259,9 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         if bad_pos_ratio >= 0.35 or overall_mean_err >= 0.18:
             severity = "CRITICAL"
             reasons.append(f"头心严重偏移={overall_mean_err*100:.1f}%(坏帧{bad_pos_ratio*100:.0f}%)")
+        if bad_size_ratio >= 0.35 or overall_mean_size_err >= 0.55:
+            severity = "CRITICAL"
+            reasons.append(f"头身比例严重失真=logErr {overall_mean_size_err:.2f}(坏帧{bad_size_ratio*100:.0f}%)")
         if severity != "CRITICAL":
             if sev_miss_ratio >= 0.05 or zero_vis_ratio >= 0.03:
                 severity = "WARN"
@@ -186,6 +269,12 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             if bad_pos_ratio >= 0.20 or overall_mean_err >= 0.13:
                 severity = "WARN"
                 reasons.append(f"局部偏移={overall_mean_err*100:.1f}%(坏帧{bad_pos_ratio*100:.0f}%)")
+            if bad_size_ratio >= 0.18 or overall_mean_size_err >= 0.35:
+                severity = "WARN"
+                reasons.append(f"局部大小偏差=logErr {overall_mean_size_err:.2f}(坏帧{bad_size_ratio*100:.0f}%)")
+            if size_inversions:
+                severity = "WARN"
+                reasons.append(f"bbox/头宽大小倒挂={len(size_inversions)}处")
             if not uses_local_humans and any_miss_ratio >= 0.25:
                 severity = "WARN"
                 reasons.append(f"未绑定_local_humans且缺人{any_miss_ratio*100:.0f}%")
@@ -200,11 +289,15 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         severe_missing_frames=severe_missing_frames,
         any_missing_frames=any_missing_frames,
         bad_pos_frames=bad_pos_frames,
+        bad_size_frames=bad_size_frames,
         zero_vis_ratio=round(zero_vis_ratio, 3),
         sev_miss_ratio=round(sev_miss_ratio, 3),
         any_miss_ratio=round(any_miss_ratio, 3),
         bad_pos_ratio=round(bad_pos_ratio, 3),
+        bad_size_ratio=round(bad_size_ratio, 3),
         mean_err=round(overall_mean_err, 3),
+        mean_size_err=round(overall_mean_size_err, 3),
+        size_inversions=size_inversions,
         reasons=reasons,
         worst_frames=picked,
     )
