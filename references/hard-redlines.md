@@ -13,3 +13,13 @@
 5. **2-round stop-loss per shot**:
    - `<= 3` localized issues in a shot → **`patch`** (targeted fix).
    - Wrong background structure/perspective, or **2 consecutive failed `patch` rounds** → escalate to **`rebuild_shot`** while keeping passed shots untouched.
+6. **Mannequin facing-direction convention (`core.rot(0)` faces `-Y`)**:
+   - On the approved 10-part mannequin, `core.rot(0)` places the white visor and chest bar facing **`-Y` (toward the camera)**.
+   - Never add a hardcoded `180.0` yaw offset for front-facing subjects; bind `body_yaw` / `head_yaw` from `_local_humans.json` and visually verify that white visors/chest bars appear on front-facing subjects.
+   - `align_gate.py` checks `shoulder.L.x - shoulder.R.x` vs `_local_humans.json` `body_yaw` and flags sustained `180°` front/back inversions as `CRITICAL` (`facing_check.suspect`).
+7. **Mandatory 4-item re-verification checklist after any fix**:
+   - Even after a targeted `patch`, never inspect only the modified spot. Re-verify all 4 items in order:
+     1. **Front/back facing direction** (white visor/chest bar visible on front-facing subjects?)
+     2. **Camera pan/tilt direction** (matches source start/mid/end?)
+     3. **Actor count & phantom detections** (no missing real subjects, no wall-photo/edge phantoms?)
+     4. **Clipping & ground/seat contact** (no overlapping torsos/arms, no floating or sunken legs?)

@@ -118,7 +118,8 @@ def _estimate_head_center_and_size(kps, conf, box_xyxy, sx, sy):
         hx = 0.5 * (x1 + x2) * sx
         hy = (y1 + 0.10 * (y2 - y1)) * sy
 
-    # Robust size estimate (matches core.py head-size scale where full-body ≈ 20-40, close-up ≈ 85-115)
+    # Robust size estimate (matches core.py head-size scale where full-body ≈ 20-40, close-up ≈ 85-260)
+    has_hips = (conf[L_HIP] > 0.3 or conf[R_HIP] > 0.3)
     size_candidates = []
     if conf[L_SH] > 0.3 and conf[R_SH] > 0.3:
         sh_w = math.hypot((kps[L_SH, 0] - kps[R_SH, 0]) * sx, (kps[L_SH, 1] - kps[R_SH, 1]) * sy)
@@ -140,7 +141,15 @@ def _estimate_head_center_and_size(kps, conf, box_xyxy, sx, sy):
         size = float(np.median(size_candidates))
     else:
         size = float(bh * 0.23)
-    size = float(np.clip(size, 10.0, 145.0))
+
+    # Close-up / side-profile safeguard: when hips are out of frame and the bbox fills
+    # much of the frame height, foreshortened shoulder width or single-ear view can
+    # severely underestimate head size (pushing the mannequin back so half the torso shows).
+    if not has_hips and bh >= CORE_H * 0.45:
+        closeup_floor = bh * 0.85
+        size = max(size, closeup_floor)
+
+    size = float(np.clip(size, 10.0, 260.0))
     return hx, hy, size
 
 

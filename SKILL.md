@@ -100,13 +100,13 @@ python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers auto
 
 ### 4. Automated Alignment Gate + Real Multimodal 3-Role Strict QA (`visual` / `geometry` / `lead`)
 - **Never auto-sign QA with hardcoded text.** Every job must pass the real 4-step gate before final rendering:
-  1. **Automated alignment + camera-direction gate** (checks projected heads vs `_local_humans.json`, head-to-hip size ratio, `avg_bbox` vs `avg_size` inversion, **and camera matrix `M.T` transpose / pan-tilt direction**):
+  1. **Automated alignment + camera-direction + facing-direction gate** (checks projected heads vs `_local_humans.json`, head-to-hip size ratio, `avg_bbox` vs `avg_size` inversion, **camera matrix `M.T` transpose / pan-tilt direction**, **and `shoulder.L.x - shoulder.R.x` vs `body_yaw` 180° front/back facing inversions**):
 
 ```bash
 python scripts/align_gate.py "<abs-path-to-job>"
 ```
 
-     Exit code `1` (`CRITICAL`: `camera_check.suspect`, `zero_vis >= 10%`, `severe_missing (orig>=2, rend<=orig-2) >= 15%`, `mean_err >= 18%` / `bad_pos >= 35%`, or `logErr >= 0.55` / `bad_size >= 35%`) **blocks QA** until `build.py` is fixed and `preview` is re-run (only override for verified non-human CU/insert false positives or intentional `sz` fixes).
+     Exit code `1` (`CRITICAL`: `camera_check.suspect`, `facing_check.suspect`, `zero_vis >= 10%`, `severe_missing (orig>=2, rend<=orig-2) >= 15%`, `mean_err >= 18%` / `bad_pos >= 35%`, or `logErr >= 0.55` / `bad_size >= 35%`) **blocks QA** until `build.py` is fixed and `preview` is re-run (only override for verified non-human CU/insert false positives or intentional `sz` fixes).
   2. **Generate per-shot multimodal comparison sheets** (top = original, bottom = previz; **start / 1/4 / mid / 3/4 / end** for shots `>= 100f` or `|yaw/pitch| > 10°`, plus **90%** for fast pans `|yaw| > 25°` or `|pitch| > 15°`):
 
 ```bash

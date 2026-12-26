@@ -172,6 +172,23 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     bad_size_frames = 0          # frame has |log(rend_span / exp_span)| > 0.45 (~1.57x off)
     worst_frames: list[dict[str, Any]] = []
 
+    # Track front/back facing agreement: on the approved mannequin, facing camera (-Y)
+    # puts shoulder.L on viewer RIGHT (sL.x > sR.x).
+    orig_yaw_by_f: dict[int, list[tuple[float, float, float]]] = {}
+    for shot in hum.get("shots", []):
+        for a in shot.get("actors", []):
+            for fk, rv in a.get("rows", {}).items():
+                try:
+                    fi_y = int(fk)
+                except ValueError:
+                    continue
+                if isinstance(rv, (list, tuple)) and len(rv) >= 4:
+                    px, py, byaw = float(rv[0]) / CANON_W, float(rv[1]) / CANON_H, float(rv[3])
+                    byaw = ((byaw + 180.0) % 360.0) - 180.0
+                    orig_yaw_by_f.setdefault(fi_y, []).append((px, py, byaw))
+    facing_checked = 0
+    facing_flipped = 0
+
     for r in rows:
         if not isinstance(r, dict) or "frame" not in r:
             continue
@@ -184,6 +201,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         actors = r.get("actors", r.get("projected", {}))
         rend: list[tuple[float, float, float, str]] = []
         if isinstance(actors, dict):
+            rend_shoulders: list[tuple[float, float, float]] = []
             for aname, kps in actors.items():
                 if not isinstance(kps, dict):
                     continue
@@ -196,6 +214,20 @@ def evaluate_job(job: Path) -> dict[str, Any]:
                         if isinstance(hip, (list, tuple)) and len(hip) >= 2:
                             rspan = abs(float(hip[1]) - ry)
                         rend.append((rx, ry, rspan, aname))
+                        sL = kps.get("shoulder.L")
+                        sR = kps.get("shoulder.R")
+                        if isinstance(sL, (list, tuple)) and len(sL) >= 2 and isinstance(sR, (list, tuple)) and len(sR) >= 2:
+                            dx = float(sL[0]) - float(sR[0])
+                            if abs(dx) >= 0.02:
+                                rend_shoulders.append((rx, ry, dx))
+            for ox, oy, obyaw in orig_yaw_by_f.get(fi, []):
+                if abs(obyaw) >= 65.0 or not rend_shoulders:
+                    continue
+                best = min(rend_shoulders, key=lambda t: (t[0] - ox) ** 2 + (t[1] - oy) ** 2)
+                if math.hypot(best[0] - ox, best[1] - oy) <= 0.18:
+                    facing_checked += 1
+                    if best[2] < 0.0:
+                        facing_flipped += 1
 
         n_o, n_r = len(orig), len(rend)
         if n_r == 0:
@@ -270,12 +302,23 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             "suspect": (not has_t and max_span >= 5.0),
         }
 
+    facing_flip_ratio = (facing_flipped / facing_checked) if facing_checked else 0.0
+    facing_check: dict[str, Any] = {
+        "checked": facing_checked,
+        "flipped": facing_flipped,
+        "flip_ratio": round(facing_flip_ratio, 3),
+        "suspect": (facing_checked >= 20 and facing_flip_ratio >= 0.35),
+    }
+
     # Classification
     reasons: list[str] = []
     severity = "OK"
     if cam_check["suspect"]:
         severity = "CRITICAL"
         reasons.append(f"相机矩阵疑似未转置(最大摇移={cam_check['max_span']:.1f}°)")
+    if facing_check["suspect"]:
+        severity = "CRITICAL"
+        reasons.append(f"人物正背朝向疑似反转180°={facing_flipped}/{facing_checked}({facing_flip_ratio*100:.0f}%)")
     if frames_with_orig == 0:
         if severity == "OK":
             severity = "NO_ACTORS"
@@ -317,6 +360,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         status=severity,
         uses_local_humans=uses_local_humans,
         camera_check=cam_check,
+        facing_check=facing_check,
         total_frames=total_frames,
         frames_with_orig=frames_with_orig,
         zero_vis_frames=zero_vis_frames,
@@ -346,7 +390,7 @@ def gate_job(job: Path) -> tuple[bool, dict[str, Any]]:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: _align_gate.py <job_dir>")
+        print("Usage: align_gate.py <job_dir>")
         sys.exit(2)
     ok, rep = gate_job(Path(sys.argv[1]))
     print(json.dumps(rep, ensure_ascii=False, indent=2))

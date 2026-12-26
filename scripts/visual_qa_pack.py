@@ -20,13 +20,13 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-sys.path.insert(0, r"c:\Users\1\Desktop\baimo\video-to-baimo\scripts")
-import white  # noqa: E402
-
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-import _align_gate  # noqa: E402
+PIPELINE_DIR = SCRIPT_DIR / "pipeline"
+for _p in (str(PIPELINE_DIR), str(SCRIPT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import white  # noqa: E402
+import align_gate  # noqa: E402
 
 
 def _read_bgr(path: Path) -> np.ndarray | None:
@@ -111,7 +111,7 @@ def build_vqa_pack(job: Path, tile_w: int = 480) -> dict[str, Any]:
     preview_mp4 = job / "preview" / "完整上下对比_低画质.mp4"
     cap = cv2.VideoCapture(str(preview_mp4)) if preview_mp4.exists() else None
 
-    _, align_rep = _align_gate.gate_job(job)
+    _, align_rep = align_gate.gate_job(job)
 
     sheets: list[dict[str, Any]] = []
     try:
