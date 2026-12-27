@@ -120,7 +120,7 @@ def stage(j,name,lo,hi,f,bars=None,focal_curve=None):
     c=collect(f'{j+1:02} · {name}')
     g={'off':offset,'name':name,'f':f,'lo':lo,'hi':hi,'collection':c,'focal_curve':focal_curve}
     for label,k in [('场景','env'),('角色','actor'),('道具','props'),('灯和摄影机','light')]:g[k]=collect(label,c)
-    cam=bpy.data.cameras.new(name);cam.lens=f*36/w;cam.sensor_width=36;cam.clip_end=22;cam.clip_start=.04
+    cam=bpy.data.cameras.new(name);cam.lens=f*36/w;cam.sensor_width=36;cam.clip_end=120;cam.clip_start=.04
     o=obj(name,cam,g['light']);o.location=(offset,0,0);o.rotation_mode='QUATERNION';g['cam']=o
     for i in range(lo,hi+1):
         o.rotation_quaternion=Matrix(optical(g,i).tolist()).to_quaternion()

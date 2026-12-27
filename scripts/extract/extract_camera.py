@@ -109,7 +109,9 @@ def extract_camera(job: Path):
             for i in range(lo, hi + 1):
                 im = _imread(frames_dir / f"{i:04d}.jpg", cv2.IMREAD_GRAYSCALE)
                 if im is not None:
-                    small = cv2.resize(im, (432, 243))
+                    h0, w0 = im.shape[:2]
+                    small_h = max(64, int(round(432.0 * h0 / max(1.0, float(w0)))))
+                    small = cv2.resize(im, (432, small_h))
                     if prev is not None:
                         dR = _rotation_from_flow(prev, small, 460.0)
                         R = dR @ R

@@ -20,7 +20,7 @@ def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def _orig_heads_by_frame(hum: dict[str, Any]) -> dict[int, list[tuple[float, float, float, str]]]:
+def _orig_heads_by_frame(hum: dict[str, Any], canon_h: float = CANON_H) -> dict[int, list[tuple[float, float, float, str]]]:
     """Return {frame_idx: [(nx, ny, nsize, actor_id), ...]} in normalized [0..1] coords."""
     by_f: dict[int, list[tuple[float, float, float, str]]] = {}
     for shot in hum.get("shots", []):
@@ -35,7 +35,7 @@ def _orig_heads_by_frame(hum: dict[str, Any]) -> dict[int, list[tuple[float, flo
                 if not isinstance(rv, (list, tuple)) or len(rv) < 3:
                     continue
                 px, py, sz = float(rv[0]), float(rv[1]), float(rv[2])
-                nx, ny = px / CANON_W, py / CANON_H
+                nx, ny = px / CANON_W, py / canon_h
                 nsz = sz / CANON_W
                 if -0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05:
                     by_f.setdefault(fi, []).append((nx, ny, nsz, aid))
@@ -289,7 +289,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     if build_path.exists() and cam_path.exists():
         raw_lines = [ln.split("#")[0].strip() for ln in build_path.read_text(encoding="utf-8", errors="replace").splitlines()]
         code_body = "\n".join(ln for ln in raw_lines if ln)
-        has_t = bool(re.search(r"\.T\b|transpose\(|zip\(\*", code_body))
+        has_t = bool(re.search(r"\.T\b|transpose\(|zip\(\*|\[c\]\[r\]", code_body))
         cam_j = _load_json(cam_path)
         max_yaw = max((abs(float(sh.get("yaw_span_deg", 0) or 0)) for sh in cam_j.get("shots", [])), default=0.0)
         max_pitch = max((abs(float(sh.get("pitch_span_deg", 0) or 0)) for sh in cam_j.get("shots", [])), default=0.0)
@@ -301,6 +301,44 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             "max_span": round(max_span, 1),
             "suspect": (not has_t and max_span >= 5.0),
         }
+
+    # Camera roll-drift check: detect sustained horizon tilt (>10°) in _local_camera.json
+    roll_check: dict[str, Any] = {
+        "max_roll_deg": 0.0,
+        "bad_roll_frames": 0,
+        "bad_roll_ratio": 0.0,
+        "suspect": False,
+    }
+    if cam_path.exists():
+        try:
+            import numpy as _np
+            _RCB = _np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], float)
+            _SGN = _np.diag([1.0, -1.0, -1.0])
+            cam_j_r = _load_json(cam_path)
+            mats_r = cam_j_r.get("matrices", [])
+            bad_r = 0
+            max_r = 0.0
+            for mr in mats_r:
+                M = _np.array(mr, dtype=float)
+                if M.shape != (3, 3):
+                    continue
+                op = _RCB @ M @ _SGN
+                # Roll angle from horizontal right-vector z component in world space
+                rz = float(op[2, 0])
+                roll_deg = abs(math.degrees(math.asin(max(-1.0, min(1.0, rz)))))
+                if roll_deg > max_r:
+                    max_r = roll_deg
+                if roll_deg > 10.0:
+                    bad_r += 1
+            ratio_r = (bad_r / max(1, len(mats_r))) if mats_r else 0.0
+            roll_check = {
+                "max_roll_deg": round(max_r, 1),
+                "bad_roll_frames": bad_r,
+                "bad_roll_ratio": round(ratio_r, 3),
+                "suspect": (bad_r >= 20 and ratio_r >= 0.10),
+            }
+        except Exception:
+            pass
 
     facing_flip_ratio = (facing_flipped / facing_checked) if facing_checked else 0.0
     facing_check: dict[str, Any] = {
@@ -319,6 +357,9 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     if facing_check["suspect"]:
         severity = "CRITICAL"
         reasons.append(f"人物正背朝向疑似反转180°={facing_flipped}/{facing_checked}({facing_flip_ratio*100:.0f}%)")
+    if roll_check["suspect"]:
+        severity = "CRITICAL"
+        reasons.append(f"相机滚转角异常倾斜=最大{roll_check['max_roll_deg']:.1f}°(坏帧{roll_check['bad_roll_ratio']*100:.0f}%)")
     if frames_with_orig == 0:
         if severity == "OK":
             severity = "NO_ACTORS"
@@ -361,6 +402,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         uses_local_humans=uses_local_humans,
         camera_check=cam_check,
         facing_check=facing_check,
+        roll_check=roll_check,
         total_frames=total_frames,
         frames_with_orig=frames_with_orig,
         zero_vis_frames=zero_vis_frames,

@@ -25,6 +25,8 @@ def _smooth_series(vals, sigma=2.5, deadzone=0.0, is_angle=False):
     arr = np.asarray(vals, dtype=np.float64)
     n = len(arr)
     if n < 3:
+        if is_angle:
+            return ((arr + 180.0) % 360.0) - 180.0
         return arr
     if is_angle:
         arr = np.degrees(np.unwrap(np.radians(arr)))
@@ -38,6 +40,8 @@ def _smooth_series(vals, sigma=2.5, deadzone=0.0, is_angle=False):
             if diff < deadzone:
                 out[k] = out[k - 1] * 0.85 + out[k] * 0.15
         sm = out
+    if is_angle:
+        sm = ((sm + 180.0) % 360.0) - 180.0
     return sm
 
 
@@ -60,18 +64,23 @@ def _estimate_yaws(kps, conf):
             front_ratio = 0.85
         # Determine facing front vs back using nose/eyes visibility & shoulder order
         face_vis = max(float(conf[NOSE]), float(conf[L_EYE]), float(conf[R_EYE]))
+        nose_c = float(conf[NOSE])
         if face_vis < 0.38:
             # Facing away (back view)
             body_yaw = 180.0
-        elif dx < 0 and float(conf[NOSE]) < 0.50:
+        elif dx < 0 and nose_c < 0.62:
+            # Reversed shoulder order without strong frontal nose => back view
             body_yaw = 180.0
         else:
             # Subtle angle off frontal
             turn = math.degrees(math.acos(float(np.clip(front_ratio, 0.2, 1.0))))
-            # Use nose offset vs shoulder midpoint for sign
+            # Use nose offset vs shoulder midpoint for sign; default frontal neutral if nose low-conf
             mid_sh_x = 0.5 * float(kps[L_SH, 0] + kps[R_SH, 0])
-            sign = 1.0 if (conf[NOSE] > 0.3 and kps[NOSE, 0] > mid_sh_x) else -1.0
-            body_yaw = sign * min(55.0, turn * 0.75)
+            if nose_c > 0.32:
+                sign = 1.0 if kps[NOSE, 0] > mid_sh_x else -1.0
+                body_yaw = sign * min(55.0, turn * 0.75)
+            else:
+                body_yaw = 0.0
 
     head_yaw = body_yaw
     head_down = 0.0
@@ -103,8 +112,8 @@ def _estimate_yaws(kps, conf):
     return float(body_yaw), float(head_yaw), float(head_down)
 
 
-def _estimate_head_center_and_size(kps, conf, box_xyxy, sx, sy):
-    """Return (head_x, head_y, head_size) in core.w=432, core.h=243 pixel space."""
+def _estimate_head_center_and_size(kps, conf, box_xyxy, sx, sy, core_h: float = CORE_H):
+    """Return (head_x, head_y, head_size) in core.w=432, core.h pixel space."""
     x1, y1, x2, y2 = box_xyxy
     bw = max(4.0, (x2 - x1) * sx)
     bh = max(8.0, (y2 - y1) * sy)
@@ -143,10 +152,15 @@ def _estimate_head_center_and_size(kps, conf, box_xyxy, sx, sy):
         size = float(bh * 0.23)
 
     # Close-up / side-profile safeguard: when hips are out of frame and the bbox fills
-    # much of the frame height, foreshortened shoulder width or single-ear view can
-    # severely underestimate head size (pushing the mannequin back so half the torso shows).
-    if not has_hips and bh >= CORE_H * 0.45:
-        closeup_floor = bh * 0.85
+    # a large fraction of the frame height, foreshortened shoulder width or single-ear view can
+    # severely underestimate head size. Avoid blindly multiplying medium-shot heights by 0.85
+    # (which inflated medium shots to extreme close-ups); use a conservative width-aware floor.
+    if not has_hips and bh >= core_h * 0.62:
+        has_both_sh = (conf[L_SH] > 0.3 and conf[R_SH] > 0.3)
+        if has_both_sh:
+            closeup_floor = min(bh * 0.58, bw * 0.78)
+        else:
+            closeup_floor = min(bh * 0.52, bw * 0.75)
         size = max(size, closeup_floor)
 
     size = float(np.clip(size, 10.0, 260.0))
@@ -206,7 +220,7 @@ def _imread(path: Path, flags=cv2.IMREAD_COLOR):
     return cv2.imdecode(buf, flags)
 
 
-def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose.pt", max_actors_per_shot: int = 6):
+def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose.pt", max_actors_per_shot: int = 8):
     from ultralytics import YOLO
 
     frames_dir = job / "frames"
@@ -225,8 +239,9 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 continue
             if frame_wh is None:
                 frame_wh = (im.shape[1], im.shape[0])
+            core_h = CORE_W * (float(im.shape[0]) / max(1.0, float(im.shape[1])))
             sx = CORE_W / float(im.shape[1])
-            sy = CORE_H / float(im.shape[0])
+            sy = core_h / float(im.shape[0])
 
             results = model.track(
                 im,
@@ -254,7 +269,7 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 area = float((xyxy[2] - xyxy[0]) * (xyxy[3] - xyxy[1])) / float(im.shape[0] * im.shape[1])
                 if area < 0.004:
                     continue
-                hx, hy, sz = _estimate_head_center_and_size(kps, kconf, xyxy, sx, sy)
+                hx, hy, sz = _estimate_head_center_and_size(kps, kconf, xyxy, sx, sy, core_h=core_h)
                 byaw, hyaw, hdown = _estimate_yaws(kps, kconf)
                 re_fb = (hx - 0.65 * sz, hy + 1.55 * sz)
                 rw_fb = (hx - 0.55 * sz, hy + 2.35 * sz)
@@ -285,17 +300,19 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                     "area": area,
                     "conf": float(bconf),
                     "seated": is_seated,
-                    "full_body": bool(len(ank_ys) >= 1 and (xyxy[3] * sy) < CORE_H - 4),
+                    "full_body": bool(len(ank_ys) >= 1 and (xyxy[3] * sy) < core_h - 4),
                     "raw_kps": kps.tolist(),
                 }
 
         # Stitch broken ByteTrack fragments belonging to the same person (temporal gap <= 45, close XY & size)
         raw_tracks = _stitch_tracklets(raw_tracks, max_gap=45, max_dist_px=48.0, max_size_ratio=1.70)
 
-        # Keep meaningful tracks (length >= 12 frames ~0.5s) to eliminate brief ghost flickers
+        # Keep meaningful tracks (shorter threshold for brief cuts so short shots don't lose all actors)
+        shot_len = hi - lo + 1
+        min_track_len = 6 if shot_len < 40 else 12
         kept = []
         for tid, frames_map in raw_tracks.items():
-            if len(frames_map) < 12:
+            if len(frames_map) < min_track_len:
                 continue
             avg_area = float(np.mean([v["area"] for v in frames_map.values()]))
             score = len(frames_map) * (avg_area ** 0.5)
@@ -377,8 +394,8 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 else:
                     # Arms & wrists fed into IK solver: strong smoothing + deadzone kills forearm tremor
                     mat[:, col] = _smooth_series(mat[:, col], sigma=2.8, deadzone=0.80)
-            # Clamp size >= 10
-            mat[:, 2] = np.clip(mat[:, 2], 10.0, 145.0)
+            # Clamp size >= 10 (raised to 260 to match close-up safeguard without clipping to 145)
+            mat[:, 2] = np.clip(mat[:, 2], 10.0, 260.0)
             rows_dict = {str(fm): [round(float(v), 2) for v in mat[fm - s_lo]] for fm in range(s_lo, s_hi + 1)}
             seat_frac = float(np.mean([v["seated"] for v in frames_map.values()]))
             full_frac = float(np.mean([v["full_body"] for v in frames_map.values()]))
