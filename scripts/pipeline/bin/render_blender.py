@@ -51,7 +51,7 @@ s.render.resolution_percentage=100
 s.render.use_sequencer=False
 s.render.use_persistent_data=True
 s.render.image_settings.file_format='PNG'
-s.render.image_settings.compression=5
+s.render.image_settings.compression=1
 if a.preview:
     s.cycles.samples=1
     s.render.resolution_y=round(216*s.render.resolution_y/s.render.resolution_x)*2

@@ -179,9 +179,70 @@ def _safe_pt(kps, conf, idx, sx, sy, fallback):
     return fallback
 
 
-def _stitch_tracklets(raw_tracks: dict, max_gap: int = 18, max_dist_px: float = 42.0, max_size_ratio: float = 1.65):
-    """Merge non-overlapping ByteTrack fragments of the same person based on gap, XY distance & head size."""
+def _safe_arm_pt(kps, conf, idx, sx, sy, fallback, core_h, is_wrist=False, elbow_pt=None, sz=30.0):
+    """Safely extract 2D elbow/wrist keypoint, rejecting bottom-border-cropped hallucinations.
+
+    In half-body / bust shots where the natural hanging wrist lies below the bottom frame edge
+    (fallback[1] > 0.95 * core_h), 2D pose estimators clamp low-confidence wrists onto the bottom
+    edge, artificially shortening the forearm and forcing 3D IK into a chicken-wing / backward bend.
+    """
+    min_conf = 0.30 if is_wrist else 0.26
+    if conf[idx] <= min_conf:
+        return fallback
+    px = float(kps[idx, 0]) * sx
+    py = float(kps[idx, 1]) * sy
+    expect_offscreen = fallback[1] > core_h * 0.95
+    if is_wrist and expect_offscreen:
+        # Wrist clamped near bottom border or low-confidence while hanging downward -> extend naturally off-screen
+        near_bottom = py >= core_h * 0.91
+        hanging_low_conf = (elbow_pt is not None and py > elbow_pt[1] + 0.15 * sz and conf[idx] < 0.52)
+        if near_bottom or hanging_low_conf:
+            if elbow_pt is not None and elbow_pt[1] < core_h * 0.95:
+                # Continue forearm naturally downward from visible elbow (full forearm ~0.84*sz)
+                return (elbow_pt[0] * 0.5 + fallback[0] * 0.5, max(fallback[1], elbow_pt[1] + 0.84 * sz))
+            return fallback
+    elif (not is_wrist) and expect_offscreen and py >= core_h * 0.96 and conf[idx] < 0.45:
+        return fallback
+    return (px, py)
+
+
+def _predict_px_cam_compensated(
+    px: float,
+    py: float,
+    f_prev: int,
+    f_curr: int,
+    cam_mats: list | None,
+    core_h: float,
+    f_cam: float,
+) -> tuple[float, float]:
+    """Reproject a CORE_W x core_h pixel from f_prev to f_curr using exact 3D camera rotation."""
+    if not cam_mats or f_prev < 0 or f_curr < 0 or f_prev >= len(cam_mats) or f_curr >= len(cam_mats):
+        return px, py
+    root_b = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], dtype=np.float64)
+    sign_b = np.diag([1.0, -1.0, -1.0])
+    op1 = root_b @ np.asarray(cam_mats[f_prev], dtype=np.float64) @ sign_b
+    op2 = root_b @ np.asarray(cam_mats[f_curr], dtype=np.float64) @ sign_b
+    v_cam1 = np.array([(px - CORE_W * 0.5) / f_cam, (core_h * 0.5 - py) / f_cam, -1.0], dtype=np.float64)
+    v_cam2 = op2.T @ (op1 @ v_cam1)
+    if v_cam2[2] >= -0.15:
+        return px, py
+    pred_x = CORE_W * 0.5 + (v_cam2[0] / (-v_cam2[2])) * f_cam
+    pred_y = core_h * 0.5 - (v_cam2[1] / (-v_cam2[2])) * f_cam
+    return float(pred_x), float(pred_y)
+
+
+def _stitch_tracklets(
+    raw_tracks: dict,
+    max_gap: int = 18,
+    max_dist_px: float = 42.0,
+    max_size_ratio: float = 1.65,
+    cam_mats: list | None = None,
+    core_h: float = 260.0,
+    f_cam: float = 440.0,
+):
+    """Merge non-overlapping ByteTrack fragments of the same person using camera-compensated XY distance & head size."""
     tracks = {tid: dict(fmap) for tid, fmap in raw_tracks.items() if len(fmap) >= 3}
+    eff_max_dist = min(max_dist_px, 34.0) if cam_mats else max_dist_px
     changed = True
     while changed:
         changed = False
@@ -197,10 +258,11 @@ def _stitch_tracklets(raw_tracks: dict, max_gap: int = 18, max_dist_px: float = 
                 if gap <= 0 or gap > max_gap:
                     continue
                 rb = map_b[start_b]["row"]
-                dist = math.hypot(ra[0] - rb[0], ra[1] - rb[1])
+                pred_x, pred_y = _predict_px_cam_compensated(ra[0], ra[1], end_a, start_b, cam_mats, core_h, f_cam)
+                dist = math.hypot(pred_x - rb[0], pred_y - rb[1])
                 sz_ratio = max(ra[2], rb[2]) / max(1.0, min(ra[2], rb[2]))
                 # Allow slightly larger drift proportional to gap for walking actors
-                allow_dist = max_dist_px + gap * 1.8
+                allow_dist = eff_max_dist + gap * 1.6
                 if dist <= allow_dist and sz_ratio <= max_size_ratio:
                     cost = dist + gap * 1.2 + (sz_ratio - 1.0) * 20.0
                     if cost < best_cost:
@@ -288,14 +350,15 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 area = float((xyxy[2] - xyxy[0]) * (xyxy[3] - xyxy[1])) / float(im.shape[0] * im.shape[1])
                 hx, hy, sz = _estimate_head_center_and_size(kps, kconf, xyxy, sx, sy, core_h=core_h)
                 byaw, hyaw, hdown = _estimate_yaws(kps, kconf)
-                re_fb = (hx - 0.65 * sz, hy + 1.55 * sz)
-                rw_fb = (hx - 0.55 * sz, hy + 2.35 * sz)
-                le_fb = (hx + 0.65 * sz, hy + 1.55 * sz)
-                lw_fb = (hx + 0.55 * sz, hy + 2.35 * sz)
-                re = _safe_pt(kps, kconf, R_EL, sx, sy, re_fb)
-                rw = _safe_pt(kps, kconf, R_WR, sx, sy, rw_fb)
-                le = _safe_pt(kps, kconf, L_EL, sx, sy, le_fb)
-                lw = _safe_pt(kps, kconf, L_WR, sx, sy, lw_fb)
+                arm_sgn = 1.0 if math.cos(math.radians(byaw)) >= 0.0 else -1.0
+                re_fb = (hx - arm_sgn * 0.65 * sz, hy + 1.55 * sz)
+                rw_fb = (hx - arm_sgn * 0.55 * sz, hy + 2.35 * sz)
+                le_fb = (hx + arm_sgn * 0.65 * sz, hy + 1.55 * sz)
+                lw_fb = (hx + arm_sgn * 0.55 * sz, hy + 2.35 * sz)
+                re = _safe_arm_pt(kps, kconf, R_EL, sx, sy, re_fb, core_h, is_wrist=False, sz=sz)
+                rw = _safe_arm_pt(kps, kconf, R_WR, sx, sy, rw_fb, core_h, is_wrist=True, elbow_pt=re, sz=sz)
+                le = _safe_arm_pt(kps, kconf, L_EL, sx, sy, le_fb, core_h, is_wrist=False, sz=sz)
+                lw = _safe_arm_pt(kps, kconf, L_WR, sx, sy, lw_fb, core_h, is_wrist=True, elbow_pt=le, sz=sz)
                 # Detect seated posture heuristically via hip-to-knee vertical compression
                 is_seated = False
                 if kconf[L_HIP] > 0.25 and kconf[L_KNEE] > 0.25 and kconf[L_SH] > 0.25:
@@ -321,8 +384,17 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                     "raw_kps": kps.tolist(),
                 }
 
-        # Stitch broken ByteTrack fragments belonging to the same person (temporal gap <= 45, close XY & size)
-        raw_tracks = _stitch_tracklets(raw_tracks, max_gap=45, max_dist_px=48.0, max_size_ratio=1.70)
+        # Stitch broken ByteTrack fragments belonging to the same person (with 3D camera-rotation compensation)
+        shot_core_h = CORE_W * (float(frame_wh[1]) / max(1.0, float(frame_wh[0]))) if frame_wh else 260.0
+        raw_tracks = _stitch_tracklets(
+            raw_tracks,
+            max_gap=45,
+            max_dist_px=48.0,
+            max_size_ratio=1.70,
+            cam_mats=camera_data.get("matrices"),
+            core_h=shot_core_h,
+            f_cam=float(sh.get("focal", 440.0) or 440.0),
+        )
 
         # Keep meaningful tracks using dynamic length/area/confidence thresholds instead of hard 12f cutoff
         shot_len = hi - lo + 1
@@ -559,6 +631,53 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
             pose_reliable = (not is_tiny) and ("low_conf" not in quality_flags)
             tier = "background" if is_tiny else ("primary" if (rank < 6 or avg_area >= 0.04) else "background")
 
+            # Distant/background small-actor (<24px) world-velocity heading stabilization:
+            # Prevents 180-deg occlusion spinning on walking background figures without affecting foreground leads (>=24px).
+            yaw_mode = "pose"
+            if avg_sz < 24.0 and cam_yaws is not None and cam_mats and len(mat) >= 4:
+                sc_est2 = float(np.clip(0.95 + (0.04 if avg_sz > 55 else 0.0), 0.85, 1.05))
+                w_all = np.zeros((len(mat), 3), dtype=np.float64)
+                for k_i in range(len(mat)):
+                    fm_i = s_lo + k_i
+                    if 0 <= fm_i < len(cam_mats):
+                        op_i = root_b @ np.asarray(cam_mats[fm_i], dtype=np.float64) @ sign_b
+                        dep_i = 0.43 * sc_est2 * f_cam / max(4.5, mat[k_i, 2])
+                        ray_i = op_i @ np.array([(mat[k_i, 0] - CORE_W / 2.0) / f_cam, (core_h / 2.0 - mat[k_i, 1]) / f_cam, -1.0])
+                        w_all[k_i] = ray_i * dep_i
+                sig_w = min(8.0, max(3.0, len(mat) / 6.0))
+                wx_s = gaussian_filter1d(w_all[:, 0], sigma=sig_w, mode="nearest")
+                wy_s = gaussian_filter1d(w_all[:, 1], sigma=sig_w, mode="nearest")
+                vx_s = np.gradient(wx_s) * fps_val
+                vy_s = np.gradient(wy_s) * fps_val
+                spd_s = np.hypot(vx_s, vy_s)
+                mov_mask = spd_s >= 0.35
+                if is_walking and (not is_seated) and int(np.sum(mov_mask)) >= max(3, int(0.20 * len(mat))):
+                    vel_wy = np.degrees(np.arctan2(vx_s, -vy_s))
+                    valid_idx = np.where(mov_mask)[0]
+                    tgt_wy = np.empty(len(mat), dtype=np.float64)
+                    for k_i in range(len(mat)):
+                        tgt_wy[k_i] = vel_wy[k_i] if mov_mask[k_i] else vel_wy[valid_idx[int(np.argmin(np.abs(valid_idx - k_i)))]]
+                    unw_wy = np.degrees(np.unwrap(np.radians(tgt_wy)))
+                    if len(unw_wy) >= 5:
+                        unw_wy = gaussian_filter1d(unw_wy, sigma=4.0, mode="nearest")
+                    lim_wy = np.empty_like(unw_wy)
+                    lim_wy[0] = unw_wy[0]
+                    for k_i in range(1, len(unw_wy)):
+                        lim_wy[k_i] = lim_wy[k_i - 1] + max(-3.5, min(3.5, float(unw_wy[k_i] - lim_wy[k_i - 1])))
+                    rel_y = ((lim_wy + cam_yaws + 180.0) % 360.0) - 180.0
+                    mat[:, 3] = rel_y
+                    mat[:, 4] = rel_y
+                    rows_dict = {str(fm): [round(float(v), 2) for v in mat[fm - s_lo]] for fm in range(s_lo, s_hi + 1)}
+                    yaw_mode = "world_velocity_heading"
+                else:
+                    rad_w = np.radians(mat[:, 3] - cam_yaws)
+                    med_wy = math.degrees(math.atan2(float(np.mean(np.sin(rad_w))), float(np.mean(np.cos(rad_w)))))
+                    rel_y = ((med_wy + cam_yaws + 180.0) % 360.0) - 180.0
+                    mat[:, 3] = rel_y
+                    mat[:, 4] = rel_y
+                    rows_dict = {str(fm): [round(float(v), 2) for v in mat[fm - s_lo]] for fm in range(s_lo, s_hi + 1)}
+                    yaw_mode = "world_locked_median"
+
             actors.append({
                 "id": f"s{si}_a{rank}",
                 "track_id": tid,
@@ -576,6 +695,7 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 "world_anchor": world_anchor,
                 "walking": is_walking,
                 "walk_mag": walk_mag,
+                "yaw_mode": yaw_mode,
                 "full_body": full_frac > 0.35,
                 "avg_size": round(avg_sz, 2),
                 "avg_foot_y": round(float(np.median(list(dense_foot.values()))), 2),

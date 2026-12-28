@@ -185,7 +185,16 @@ def arm_set(g,i,root,ori,scale,landmarks,prior,contact=None,head_center=None,con
     for index,(side,sg) in enumerate((('R',-1),('L',1))):
         ax,ay,hx,hy=landmarks[index]
         sh=center+R@np.array([.325*sg,0,.605])*scale
-        v=nrm(ray(g,i,hx,hy))
+        # If the 2D wrist is clamped near the bottom frame border on a downward-hanging arm,
+        # extend the candidate ray naturally past the frame edge so the arm is cropped cleanly
+        # by the camera instead of folding into an unnatural chicken-wing inside the frame.
+        sh_2d=project(sh[None,:],C,O,f)[0]
+        arm_px_2L=2.*L*f/max(.2,float(np.linalg.norm(sh-C)))
+        bottom_cropped=(not(contact and side in contact)
+                        and hy>=h*.90 and hy>sh_2d[1]
+                        and (hy-sh_2d[1])<.92*arm_px_2L)
+        hy_eff=max(hy,sh_2d[1]+.96*arm_px_2L) if bottom_cropped else hy
+        v=nrm(ray(g,i,hx,hy_eff))
         dp=np.dot(sh-C,v);r2=np.dot(sh-C,sh-C)-dp*dp
         intersect=4*L*L-r2
         radius=math.sqrt(max(.0001,intersect))
@@ -200,7 +209,13 @@ def arm_set(g,i,root,ori,scale,landmarks,prior,contact=None,head_center=None,con
         elbow=e[:,None]+bulge[:,None,None]*(tang[:,None]*np.cos(angles)[None,:,None]+w2[:,None]*np.sin(angles)[None,:,None])
         wrist=np.broadcast_to(midpoints[:,None],elbow.shape)
         ep,wp=project(elbow,C,O,f),project(wrist,C,O,f)
-        err=np.sum((ep-[ax,ay])**2,axis=-1)*.65+np.sum((wp-[hx,hy])**2,axis=-1)*3.2
+        if bottom_cropped:
+            # Keep horizontal alignment and prevent wrist from lifting above bottom edge,
+            # while allowing it to hang naturally below the frame border.
+            wy_err=np.maximum(0.,hy-wp[...,1])
+            err=np.sum((ep-[ax,ay])**2,axis=-1)*.55+((wp[...,0]-hx)**2+wy_err**2)*2.4+((2*L-dist)[:,None]**2)*180.
+        else:
+            err=np.sum((ep-[ax,ay])**2,axis=-1)*.65+np.sum((wp-[hx,hy])**2,axis=-1)*3.2
         # Keep the forearm outside the thorax volume even when wrists overlap in the image.
         probe=elbow[:,:,None,:]+(wrist-elbow)[:,:,None,:]*np.array([.12,.31,.50,.69,.88,1.0])[None,None,:,None]
         body=(probe-center)@R
@@ -213,11 +228,24 @@ def arm_set(g,i,root,ori,scale,landmarks,prior,contact=None,head_center=None,con
             clearance=np.linalg.norm(probe-np.asarray(head_center),axis=-1)
             err+=np.sum(np.maximum(0,.276*scale-clearance)**2,axis=-1)*130000
         reach=(wrist-center)@R
+        # Anatomical elbow-hinge guard: natural elbow bends backward (+Y in torso-local frame),
+        # never jutting forward (-Y) while forearm folds back; also damp extreme sideways chicken-wing flare.
+        sh_loc=np.array([.325*sg,0.,.605])*scale
+        el_loc=(elbow-center)@R
+        mid_loc=.5*(sh_loc+reach)
+        bend_y=el_loc[...,1]-mid_loc[...,1]
+        err+=np.maximum(0.,-(bend_y+.035*scale))**2*18000
+        below_sh=(reach[...,2]<.50*scale)
+        side_flare=np.maximum(0.,el_loc[...,0]*sg-.48*scale)
+        err+=np.where(below_sh,side_flare*side_flare*6500,0.)
         prev=prior.get(side)
         if prev is not None:
             err+=(np.sum((elbow-sh-prev[0])**2,axis=-1)*210
                  +np.sum((wrist-sh-prev[1])**2,axis=-1)*95)
         err+=np.maximum(0,reach[...,1]-.07*scale)**2*680
+        # Prevent anatomical behind-the-back contortions (wrist behind coronal plane AND tucked behind torso width)
+        # while keeping front-of-chest gestures (reach.y<=0) and ipsilateral walk/run backswing (sg*reach.x>=0.20) unaffected.
+        err+=np.minimum(np.maximum(0,reach[...,1]-.03*scale),np.maximum(0,.20*scale-sg*reach[...,0]))**2*800000
         if contact and side in contact:
             err+=np.sum((wrist-np.array(contact[side]))**2,axis=-1)*contact_weight
         ranks=np.argpartition(err.ravel(),18)[:18] if intersect>=-.8 else np.argpartition(err.ravel(),12)[:12]
