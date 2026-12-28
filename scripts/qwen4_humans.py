@@ -207,6 +207,25 @@ def _build_shot_actors(
             ix = np.interp(f_all, f_obs, hxs)
             iy = np.interp(f_all, f_obs, hys)
             isz = np.interp(f_all, f_obs, hsz)
+            # Edge-crop safeguard: freeze leading/trailing border frames' sz & anomalous y jumps
+            edge_margin = 0.12 * core_w
+            in_idx = np.where((ix >= edge_margin) & (ix <= core_w - edge_margin))[0]
+            if len(in_idx) >= 2:
+                first_in, last_in = int(in_idx[0]), int(in_idx[-1])
+                if first_in > 0:
+                    e_sl = in_idx[:min(6, len(in_idx))]
+                    e_sz, e_y = float(np.median(isz[e_sl])), float(np.median(iy[e_sl]))
+                    isz[:first_in] = e_sz
+                    yj = np.abs(iy[:first_in] - e_y) > max(10.0, 0.32 * e_sz)
+                    if np.any(yj):
+                        iy[:first_in] = np.where(yj, e_y, iy[:first_in])
+                if last_in < len(ix) - 1:
+                    x_sl = in_idx[max(0, len(in_idx) - 6):]
+                    x_sz, x_y = float(np.median(isz[x_sl])), float(np.median(iy[x_sl]))
+                    isz[last_in + 1:] = x_sz
+                    yj = np.abs(iy[last_in + 1:] - x_y) > max(10.0, 0.32 * x_sz)
+                    if np.any(yj):
+                        iy[last_in + 1:] = np.where(yj, x_y, iy[last_in + 1:])
             if len(ix) >= 5:
                 ix = gaussian_filter1d(ix, sigma=1.6)
                 iy = gaussian_filter1d(iy, sigma=1.6)
@@ -387,21 +406,61 @@ def main() -> int:
         tracks = _stitch_tracks(samples, max_gap=max_gap)
         actors = _build_shot_actors(si, lo, hi, tracks, core_w, core_h, min_obs=1, head_scale=args.head_scale)
         if args.merge_yolo and si in yolo_shots and yolo_shots[si]:
-            # Keep smooth 30fps YOLO tracks and append Qwen4 tracks that YOLO missed (far/aerial/wall-side)
-            merged = list(yolo_shots[si])
+            # Qwen4-led semantic/distant-facing + YOLO 30fps foreground displacement & arms fusion:
+            # - Keep YOLO's 30fps (x, y, sz) smoothness and real 17-keypoint elbows/wrists
+            # - For matched distant/small actors (avg_size < 24px): override noisy YOLO yaws with Qwen4 semantic facing
+            #   (preserves true side profiles and kills 0/180 keypoint wobble!)
+            # - For matched foreground actors (avg_size >= 24px): keep YOLO 30fps arms/motion, but correct 180-deg
+            #   front/back inversions (>=115 deg disagreement) using Qwen4 semantic facing + inherit semantic label
+            # - Append all Qwen4-only actors missed by YOLO (aerial/wall-side/occluded crowds)
+            merged = [dict(ya, rows={k: list(v) for k, v in ya.get("rows", {}).items()}) for ya in yolo_shots[si]]
             for qa in actors:
-                q_mid_f = str((qa["active"][0] + qa["active"][1]) // 2)
-                q_row = qa["rows"].get(q_mid_f) or next(iter(qa["rows"].values()))
-                dup = False
+                q_lo, q_hi = int(qa["active"][0]), int(qa["active"][1])
+                best_ya = None
+                best_dist = 1e9
                 for ya in merged:
-                    y_row = ya["rows"].get(q_mid_f)
-                    if y_row and math.hypot(q_row[0] - y_row[0], q_row[1] - y_row[1]) < max(24.0, q_row[2] * 1.1):
-                        dup = True
-                        break
-                if not dup:
-                    qa = dict(qa)
-                    qa["id"] = f"s{si}_q{len(merged)}"
-                    merged.append(qa)
+                    y_lo, y_hi = int(ya["active"][0]), int(ya["active"][1])
+                    ov_lo, ov_hi = max(q_lo, y_lo), min(q_hi, y_hi)
+                    if ov_hi < ov_lo:
+                        continue
+                    ov_mid = str((ov_lo + ov_hi) // 2)
+                    q_row = qa["rows"].get(ov_mid)
+                    y_row = ya["rows"].get(ov_mid)
+                    if not q_row or not y_row:
+                        continue
+                    d = math.hypot(q_row[0] - y_row[0], q_row[1] - y_row[1])
+                    thresh = max(26.0, float(q_row[2]) * 1.15)
+                    if d < thresh and d < best_dist:
+                        best_dist = d
+                        best_ya = ya
+                if best_ya is not None:
+                    # Inherit Qwen4 semantic label
+                    q_lbl = str(qa.get("label", "")).strip()
+                    if q_lbl and not q_lbl.startswith("person_"):
+                        best_ya["label"] = q_lbl
+                    best_ya["qwen4_fused"] = True
+                    y_avg_sz = float(best_ya.get("avg_size", 30.0) or 30.0)
+                    y_rows = best_ya["rows"]
+                    q_rows = qa["rows"]
+                    for fk, qr in q_rows.items():
+                        if fk not in y_rows:
+                            continue
+                        yr = y_rows[fk]
+                        q_by, q_hy = float(qr[3]), float(qr[4])
+                        y_by = float(yr[3])
+                        ang_diff = abs(((y_by - q_by + 180.0) % 360.0) - 180.0)
+                        if y_avg_sz < 24.0:
+                            # Distant/small actor: trust Qwen4 semantic facing (kills wobble, keeps side profiles!)
+                            yr[3] = round(q_by, 2)
+                            yr[4] = round(q_hy, 2)
+                        elif ang_diff >= 115.0:
+                            # Foreground actor: fix sustained 180-deg front/back YOLO inversion
+                            yr[3] = round(q_by, 2)
+                            yr[4] = round(q_hy, 2)
+                else:
+                    qa_new = dict(qa)
+                    qa_new["id"] = f"s{si}_q{len(merged)}"
+                    merged.append(qa_new)
             actors = merged
         print(f"     Shot {si} stitched -> {len(actors)} actors", flush=True)
         result["shots"].append({"index": si, "start": lo, "end": hi, "actors": actors})

@@ -74,11 +74,17 @@ def _estimate_yaws(kps, conf):
         else:
             # Subtle angle off frontal
             turn = math.degrees(math.acos(float(np.clip(front_ratio, 0.2, 1.0))))
-            # Use nose offset vs shoulder midpoint for sign; default frontal neutral if nose low-conf
+            # Use nose offset vs shoulder midpoint for sign; add small deadzone on wide-open frontal
+            # shoulders so 1px nose jitter never flips +45/-45 while narrow side profiles keep their turn
             mid_sh_x = 0.5 * float(kps[L_SH, 0] + kps[R_SH, 0])
+            sh_w_px = max(4.0, abs(dx))
             if nose_c > 0.32:
-                sign = 1.0 if kps[NOSE, 0] > mid_sh_x else -1.0
-                body_yaw = sign * min(55.0, turn * 0.75)
+                nose_dx = float(kps[NOSE, 0]) - mid_sh_x
+                if front_ratio > 0.65 and abs(nose_dx) < 0.08 * sh_w_px:
+                    body_yaw = 0.0
+                else:
+                    sign = 1.0 if nose_dx >= 0.0 else -1.0
+                    body_yaw = sign * min(55.0, turn * 0.75)
             else:
                 body_yaw = 0.0
 
@@ -224,6 +230,17 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
     from ultralytics import YOLO
 
     frames_dir = job / "frames"
+    fps_val = 30.0
+    src_path = job / "source.json"
+    if src_path.is_file():
+        try:
+            fps_raw = str(json.loads(src_path.read_text(encoding="utf-8-sig")).get("fps", "30"))
+            fps_val = (
+                float(fps_raw.split("/")[0]) / max(1e-6, float(fps_raw.split("/")[1]))
+                if "/" in fps_raw else float(fps_raw)
+            )
+        except Exception:
+            fps_val = 30.0
     model = YOLO(model_name)
     shots_out = []
 
@@ -384,10 +401,64 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
 
             # Smooth 14 channels across [s_lo, s_hi]
             mat = np.asarray([dense_rows[fm] for fm in range(s_lo, s_hi + 1)], dtype=np.float64)
+
+            # Edge-crop safeguard: when an actor enters/exits near left/right borders (<12% or >88% CORE_W),
+            # 2D bbox truncation collapses head `sz` (pushing 3D depth meters away) and drags `y` down.
+            # Freeze leading/trailing border frames' `sz` (and anomalous `y` jumps) from stable interior frames!
+            edge_margin = 0.12 * CORE_W
+            interior_idx = np.where((mat[:, 0] >= edge_margin) & (mat[:, 0] <= CORE_W - edge_margin))[0]
+            if len(interior_idx) >= 3:
+                first_in = int(interior_idx[0])
+                last_in = int(interior_idx[-1])
+                if first_in > 0:
+                    enter_slice = interior_idx[:min(6, len(interior_idx))]
+                    enter_sz = float(np.median(mat[enter_slice, 2]))
+                    enter_y = float(np.median(mat[enter_slice, 1]))
+                    mat[:first_in, 2] = enter_sz
+                    y_jump = np.abs(mat[:first_in, 1] - enter_y) > max(10.0, 0.32 * enter_sz)
+                    if np.any(y_jump):
+                        mat[:first_in, 1] = np.where(y_jump, enter_y, mat[:first_in, 1])
+                if last_in < len(mat) - 1:
+                    exit_slice = interior_idx[max(0, len(interior_idx) - 6):]
+                    exit_sz = float(np.median(mat[exit_slice, 2]))
+                    exit_y = float(np.median(mat[exit_slice, 1]))
+                    mat[last_in + 1:, 2] = exit_sz
+                    y_jump = np.abs(mat[last_in + 1:, 1] - exit_y) > max(10.0, 0.32 * exit_sz)
+                    if np.any(y_jump):
+                        mat[last_in + 1:, 1] = np.where(y_jump, exit_y, mat[last_in + 1:, 1])
+                med_in_sz = float(np.median(mat[interior_idx, 2]))
+                if med_in_sz >= 22.0:
+                    mat[:, 2] = np.clip(mat[:, 2], med_in_sz * 0.78, med_in_sz * 1.25)
+
             # Prevent close-up/exit-edge scale collapse when actor clips frame border
             med_sz = float(np.median(mat[:, 2]))
             if med_sz >= 55.0:
                 mat[:, 2] = np.clip(mat[:, 2], med_sz * 0.78, med_sz * 1.22)
+
+            # Distant-actor rotational spike suppression (fallback when Qwen4 is offline):
+            # Apply a circular median filter (window=7) on body_yaw & head_yaw for small/distant actors
+            # (med_sz < 22px) to remove 1-3 frame 0/180 or +/-50 flips WITHOUT erasing true side profiles!
+            if med_sz < 22.0 and len(mat) >= 7:
+                from scipy.ndimage import median_filter
+                for yaw_col in (3, 4):
+                    rad = np.deg2rad(mat[:, yaw_col])
+                    ms = median_filter(np.sin(rad), size=7, mode="nearest")
+                    mc = median_filter(np.cos(rad), size=7, mode="nearest")
+                    mat[:, yaw_col] = np.rad2deg(np.arctan2(ms, mc))
+
+            # Precompute per-frame camera yaw for [s_lo..s_hi] (used for pan-gated torso yaw & 3D world speed)
+            cam_mats = camera_data.get("matrices")
+            root_b = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float64)
+            sign_b = np.diag([1.0, -1.0, -1.0])
+            cam_yaws = None
+            if cam_mats and len(cam_mats) > s_hi:
+                cy_list = []
+                for fm_i in range(s_lo, s_hi + 1):
+                    op_i = root_b @ np.asarray(cam_mats[fm_i], dtype=np.float64) @ sign_b
+                    look_i = -op_i[:, 2]
+                    cy_list.append(math.degrees(math.atan2(float(look_i[0]), float(look_i[1]))))
+                cam_yaws = np.asarray(cy_list, dtype=np.float64)
+
             for col in range(mat.shape[1]):
                 if col in (0, 1):
                     # Head/root XY position: lighter smoothing/deadzone to preserve subtle sway & nods
@@ -395,8 +466,22 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 elif col == 2:
                     # Size controls perspective depth: moderate smoothing kills breathing noise without freezing leans
                     mat[:, col] = _smooth_series(mat[:, col], sigma=3.0, deadzone=0.15)
+                elif col == 3 and cam_yaws is not None and len(mat) >= 5:
+                    # Pan-gated world-space torso body_yaw denoising:
+                    # Smooth torso yaw in world space; ONLY apply stronger damping on frames where
+                    # camera angular speed |d_cam_yaw| > 0.35 deg/frame (motion blur), leaving static/slow
+                    # frames and all head_yaw / arm channels 100% crisp for subtle micro-motions!
+                    cy_unw = np.rad2deg(np.unwrap(np.deg2rad(cam_yaws)))
+                    cam_spd = np.abs(np.gradient(cy_unw))
+                    blend = np.clip((cam_spd - 0.35) / 0.85, 0.0, 1.0)
+                    wy_unw = np.rad2deg(np.unwrap(np.deg2rad(mat[:, 3] - cam_yaws)))
+                    wy_light = gaussian_filter1d(wy_unw, sigma=1.8, mode="nearest")
+                    wy_damped = gaussian_filter1d(wy_unw, sigma=4.2, mode="nearest")
+                    wy_final = wy_light * (1.0 - blend) + wy_damped * blend
+                    rel_final = wy_final + cam_yaws
+                    mat[:, 3] = ((rel_final + 180.0) % 360.0) - 180.0
                 elif col in (3, 4, 5):
-                    # Body/head yaw & pitch: unwrap angles before smoothing to prevent 180/-180 flips
+                    # Head yaw & pitch (and fallback body_yaw): unwrap angles before light smoothing
                     mat[:, col] = _smooth_series(mat[:, col], sigma=1.8, deadzone=0.0, is_angle=True)
                 else:
                     # Arms & wrists fed into IK solver: preserve small gestures while damping jitter
@@ -408,17 +493,55 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
             full_frac = float(np.mean([v["full_body"] for v in frames_map.values()]))
             avg_sz = float(np.mean(mat[:, 2]))
 
-            # Estimate walking motion from horizontal + depth-scale velocity (excluding seated actors)
+            # Compute 3D camera-compensated world positions on interior frames:
+            # 1) Detects true stationary actors (reveals via camera pan) -> emits stationary=True + world_anchor
+            # 2) Computes true 3D world speed (m/s) so camera pan NEVER falsely flags static people as walking!
+            world_anchor = None
+            is_stationary = False
+            world_speed_mps = None
+            f_cam = float(sh.get("focal", 440.0) or 440.0)
+            if cam_mats and len(interior_idx) >= 8:
+                sc_est = float(np.clip(0.95 + (0.04 if avg_sz > 55 else 0.0), 0.85, 1.05))
+                w_pts = []
+                w_frames = []
+                for k_in in interior_idx:
+                    fm_i = s_lo + int(k_in)
+                    if 0 <= fm_i < len(cam_mats):
+                        px_i, py_i, sz_i = mat[k_in, 0], mat[k_in, 1], max(6.0, mat[k_in, 2])
+                        dep_i = 0.43 * sc_est * f_cam / sz_i
+                        op_i = root_b @ np.asarray(cam_mats[fm_i], dtype=np.float64) @ sign_b
+                        ray_i = op_i @ np.array([(px_i - CORE_W / 2.0) / f_cam, (core_h / 2.0 - py_i) / f_cam, -1.0])
+                        w_pts.append(ray_i * dep_i)
+                        w_frames.append(fm_i)
+                if len(w_pts) >= 8:
+                    wp = np.asarray(w_pts, dtype=np.float64)
+                    wf = np.asarray(w_frames, dtype=np.float64)
+                    med_w = np.median(wp, axis=0)
+                    spread_xy = float(np.percentile(np.hypot(wp[:, 0] - med_w[0], wp[:, 1] - med_w[1]), 75))
+                    world_anchor = [round(float(med_w[0]), 3), round(float(med_w[1]), 3), round(float(med_w[2]), 3)]
+                    if spread_xy <= 0.45:
+                        is_stationary = True
+                    # Camera-compensated 3D horizontal speed (m/s) across consecutive interior frames
+                    df_step = np.diff(wf)
+                    valid_step = df_step >= 1.0
+                    if np.any(valid_step):
+                        d_xy = np.hypot(np.diff(wp[:, 0]), np.diff(wp[:, 1]))[valid_step]
+                        world_speed_mps = float(np.median(d_xy / df_step[valid_step]) * fps_val)
+
+            # Estimate walking motion from 3D camera-compensated world speed (fallback to 2D only if no camera)
             is_seated = seat_frac > 0.45
-            if len(mat) >= 12 and not is_seated and avg_sz < 68.0:
+            if is_seated or is_stationary or avg_sz >= 68.0 or len(mat) < 12:
+                is_walking = False
+                walk_mag = 0.0
+            elif world_speed_mps is not None:
+                is_walking = world_speed_mps >= 0.45
+                walk_mag = round(float(np.clip(world_speed_mps / 1.4, 0.30, 0.95)), 2) if is_walking else 0.0
+            else:
                 dx = np.diff(mat[:, 0])
                 ds = np.diff(mat[:, 2])
                 speed = float(np.median(np.hypot(dx, ds * 1.8)))
                 is_walking = speed >= 0.30
                 walk_mag = round(float(np.clip(speed / 1.4, 0.30, 0.95)), 2) if is_walking else 0.0
-            else:
-                is_walking = False
-                walk_mag = 0.0
 
             quality_flags = []
             if avg_area < 0.004:
@@ -449,6 +572,8 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 "active": [s_lo, s_hi],
                 "scale": round(float(np.clip(0.95 + (0.04 if avg_sz > 55 else 0.0), 0.85, 1.05)), 2),
                 "seated": is_seated,
+                "stationary": is_stationary,
+                "world_anchor": world_anchor,
                 "walking": is_walking,
                 "walk_mag": walk_mag,
                 "full_body": full_frac > 0.35,

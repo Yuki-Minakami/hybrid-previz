@@ -31,3 +31,6 @@
    - `visual_qa_pack.py` samples at **0.4s (normal/slow)** and **0.2s (fast/large-pan)** intervals.
    - The independent blind reviewer subagent MUST inspect **100% of the sheets listed in `vqa_manifest.json`** (zero skipping). `pass_3qa.py` rejects any verdict missing even one sheet.
    - Any shot where the source shows clear live action (hugging, crossing, bending, walking past) while the previz stands frozen **must be marked `major` and rejected**.
+10. **Edge-entry/exit jitter & stationary world-anchor lock**:
+   - Never compute 3D depth directly from raw border-cropped `sz` when an actor enters or exits near the left/right frame edge (`x < 0.12*W` or `x > 0.88*W`) — truncated bboxes collapse `sz` and cause severe depth-pop/vertical bounce.
+   - Rely on the extractor's edge-crop `sz`/`y` freeze (`extract_humans.py` / `qwen4_humans.py`) and, for stationary subjects revealed by a camera pan (`stationary=true` / `world_anchor`), lock their 3D world `(X, Y, Z)` to their stable interior-frame `world_anchor` while preserving live upper-body/head animation.

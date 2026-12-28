@@ -185,6 +185,148 @@ def _detect_bbox_size_inversions(hum: dict[str, Any]) -> list[dict[str, Any]]:
     return inversions
 
 
+def _check_temporal_jitter(rows: list[dict[str, Any]], shot_starts: set[int]) -> dict[str, Any]:
+    """Detect edge-entry/exit depth/vertical pop and high-frequency lateral/torso sway from frames.json.
+
+    Catches temporal jitter that static 0.2s-0.4s contact sheets miss:
+    1) Edge-crop entry/exit pop: actor near left/right border (<14% or >86% X) exhibits
+       >=1.35x vertical scale jump (depth pop) or >=10% frame-height vertical head jump
+       compared against its stable interior frames.
+    2) High-frequency sway/oscillation: sustained 2nd-difference spikes in head XY,
+       log(head-to-hip span), or shoulder-width (torso yaw rocking).
+    """
+    # Collect per-actor time series: {actor_name: [(frame, hx, hy, span, sh_w), ...]}
+    series: dict[str, list[tuple[int, float, float, float, float]]] = {}
+    for r in rows:
+        if not isinstance(r, dict) or "frame" not in r:
+            continue
+        fi = int(r["frame"])
+        acts = r.get("actors", r.get("projected", {}))
+        if not isinstance(acts, dict):
+            continue
+        for aname, ad in acts.items():
+            if not isinstance(ad, dict):
+                continue
+            hp = ad.get("head")
+            hip = ad.get("hip")
+            if not (isinstance(hp, (list, tuple)) and len(hp) >= 2 and isinstance(hip, (list, tuple)) and len(hip) >= 2):
+                continue
+            hx, hy = float(hp[0]), float(hp[1])
+            if not (-0.08 <= hx <= 1.08 and -0.08 <= hy <= 1.08):
+                continue
+            span = max(0.01, abs(float(hip[1]) - hy))
+            sL, sR = ad.get("shoulder.L"), ad.get("shoulder.R")
+            sh_w = (float(sL[0]) - float(sR[0])) if (
+                isinstance(sL, (list, tuple)) and len(sL) >= 2 and isinstance(sR, (list, tuple)) and len(sR) >= 2
+            ) else 0.0
+            series.setdefault(str(aname), []).append((fi, hx, hy, span, sh_w))
+
+    edge_pops: list[dict[str, Any]] = []
+    sway_actors: list[dict[str, Any]] = []
+    checked_actors = 0
+
+    for aname, pts in series.items():
+        pts.sort(key=lambda t: t[0])
+        if len(pts) < 12:
+            continue
+        checked_actors += 1
+
+        # 1) Edge-entry / edge-exit scale & vertical pop
+        in_pts = [p for p in pts if 0.15 <= p[1] <= 0.85]
+        if len(in_pts) >= 6:
+            # Entry check (leading edge frames before first interior frame)
+            first_in_f = in_pts[0][0]
+            lead_edge = [p for p in pts if p[0] < first_in_f and (p[1] < 0.14 or p[1] > 0.86)]
+            if len(lead_edge) >= 3:
+                ref_slice = in_pts[:min(8, len(in_pts))]
+                ref_span = sorted(p[3] for p in ref_slice)[len(ref_slice) // 2]
+                ref_hy = sorted(p[2] for p in ref_slice)[len(ref_slice) // 2]
+                worst_log = max(abs(math.log(max(0.01, p[3]) / max(0.01, ref_span))) for p in lead_edge)
+                worst_dy = max(abs(p[2] - ref_hy) for p in lead_edge)
+                max_step_dy = max(
+                    (abs(lead_edge[k][2] - lead_edge[k - 1][2]) for k in range(1, len(lead_edge))
+                     if lead_edge[k][0] - lead_edge[k - 1][0] == 1),
+                    default=0.0,
+                )
+                # Require genuine scale/depth pop (>=1.35x) OR combined scale+vertical pop / sharp vertical snap
+                # (avoids false positives on smooth diagonal pans where hy drifts cleanly with scale_ratio ~1.07)
+                if worst_log >= 0.30 or (worst_dy >= 0.12 and (worst_log >= 0.22 or max_step_dy >= 0.035)):
+                    edge_pops.append({
+                        "actor": aname,
+                        "type": "edge_entry_pop",
+                        "frames": [lead_edge[0][0], lead_edge[-1][0]],
+                        "scale_ratio": round(math.exp(worst_log), 2),
+                        "dy_norm": round(worst_dy, 3),
+                    })
+
+            # Exit check (trailing edge frames after last interior frame)
+            last_in_f = in_pts[-1][0]
+            trail_edge = [p for p in pts if p[0] > last_in_f and (p[1] < 0.14 or p[1] > 0.86)]
+            if len(trail_edge) >= 3:
+                ref_slice = in_pts[max(0, len(in_pts) - 8):]
+                ref_span = sorted(p[3] for p in ref_slice)[len(ref_slice) // 2]
+                ref_hy = sorted(p[2] for p in ref_slice)[len(ref_slice) // 2]
+                worst_log = max(abs(math.log(max(0.01, p[3]) / max(0.01, ref_span))) for p in trail_edge)
+                worst_dy = max(abs(p[2] - ref_hy) for p in trail_edge)
+                max_step_dy = max(
+                    (abs(trail_edge[k][2] - trail_edge[k - 1][2]) for k in range(1, len(trail_edge))
+                     if trail_edge[k][0] - trail_edge[k - 1][0] == 1),
+                    default=0.0,
+                )
+                if worst_log >= 0.30 or (worst_dy >= 0.12 and (worst_log >= 0.22 or max_step_dy >= 0.035)):
+                    edge_pops.append({
+                        "actor": aname,
+                        "type": "edge_exit_pop",
+                        "frames": [trail_edge[0][0], trail_edge[-1][0]],
+                        "scale_ratio": round(math.exp(worst_log), 2),
+                        "dy_norm": round(worst_dy, 3),
+                    })
+
+        # 2) High-frequency sway / oscillation (2nd-difference spikes on contiguous interior frames)
+        spike_frames: list[int] = []
+        max_d2x = 0.0
+        max_d2sh = 0.0
+        for k in range(1, len(pts) - 1):
+            f0, x0, y0, s0, w0 = pts[k - 1]
+            f1, x1, y1, s1, w1 = pts[k]
+            f2, x2, y2, s2, w2 = pts[k + 1]
+            if (f1 - f0) != 1 or (f2 - f1) != 1:
+                continue
+            if f1 in shot_starts or f2 in shot_starts:
+                continue
+            d2x = abs(x2 - 2.0 * x1 + x0)
+            d2y = abs(y2 - 2.0 * y1 + y0)
+            d2s = abs(math.log(s2) - 2.0 * math.log(s1) + math.log(s0))
+            d2sh = abs(w2 - 2.0 * w1 + w0)
+            if d2x > max_d2x:
+                max_d2x = d2x
+            if d2sh > max_d2sh:
+                max_d2sh = d2sh
+            if d2x > 0.025 or d2y > 0.025 or d2s > 0.08 or d2sh > 0.032:
+                spike_frames.append(f1)
+        if len(spike_frames) >= 6:
+            sway_actors.append({
+                "actor": aname,
+                "spike_frames": len(spike_frames),
+                "sample_frames": spike_frames[:6],
+                "max_d2x": round(max_d2x, 4),
+                "max_d2sh": round(max_d2sh, 4),
+            })
+
+    edge_pops.sort(key=lambda e: (-e["scale_ratio"], -e["dy_norm"]))
+    sway_actors.sort(key=lambda s: -s["spike_frames"])
+    severe_pops = [e for e in edge_pops if e["scale_ratio"] >= 1.50 or (e["scale_ratio"] >= 1.35 and e["dy_norm"] >= 0.14)]
+    severe_sway = [s for s in sway_actors if s["spike_frames"] >= 15]
+    return {
+        "checked_actors": checked_actors,
+        "edge_pop_count": len(edge_pops),
+        "sway_actor_count": len(sway_actors),
+        "edge_pops": edge_pops[:8],
+        "sway_actors": sway_actors[:8],
+        "suspect": bool(len(severe_pops) >= 2 or len(severe_sway) >= 1),
+    }
+
+
 def evaluate_job(job: Path) -> dict[str, Any]:
     """Evaluate one job strictly read-only."""
     aud_path = job / "audit.json"
@@ -406,6 +548,15 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         "suspect": (facing_checked >= 20 and facing_flip_ratio >= 0.35),
     }
 
+    shot_starts_set: set[int] = set()
+    src_path = job / "source.json"
+    if src_path.exists():
+        try:
+            shot_starts_set = {int(x) for x in _load_json(src_path).get("starts", [])}
+        except Exception:
+            pass
+    temporal_jitter_check = _check_temporal_jitter(rows, shot_starts_set)
+
     # Classification with auditable override whitelist (source video visual > flawed JSON)
     overrides = _load_overrides(job)
     applied_overrides: list[dict[str, str]] = []
@@ -434,6 +585,11 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         _apply_critical(("facing", "body_yaw"), f"人物正背朝向疑似反转180°={facing_flipped}/{facing_checked}({facing_flip_ratio*100:.0f}%)")
     if roll_check["suspect"]:
         _apply_critical(("roll", "camera_roll"), f"相机滚转角异常倾斜=最大{roll_check['max_roll_deg']:.1f}°(坏帧{roll_check['bad_roll_ratio']*100:.0f}%)")
+    if temporal_jitter_check["suspect"]:
+        _apply_critical(
+            ("jitter", "temporal_jitter"),
+            f"严重时序抖动(边缘突跳={temporal_jitter_check['edge_pop_count']}处,高频晃动={temporal_jitter_check['sway_actor_count']}人)",
+        )
     if frames_with_orig == 0:
         if severity == "OK":
             severity = "NO_ACTORS"
@@ -462,6 +618,11 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             if size_inversions:
                 severity = "WARN"
                 reasons.append(f"bbox/头宽大小倒挂={len(size_inversions)}处")
+            if temporal_jitter_check["edge_pop_count"] > 0 or temporal_jitter_check["sway_actor_count"] > 0:
+                severity = "WARN"
+                reasons.append(
+                    f"局部时序抖动(边缘突跳={temporal_jitter_check['edge_pop_count']}处,高频晃动={temporal_jitter_check['sway_actor_count']}人)"
+                )
             if not uses_local_humans and any_miss_ratio >= 0.25:
                 severity = "WARN"
                 reasons.append(f"未绑定_local_humans且缺人{any_miss_ratio*100:.0f}%")
@@ -477,6 +638,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         camera_check=cam_check,
         facing_check=facing_check,
         roll_check=roll_check,
+        temporal_jitter_check=temporal_jitter_check,
         total_frames=total_frames,
         frames_with_orig=frames_with_orig,
         zero_vis_frames=zero_vis_frames,

@@ -82,14 +82,17 @@ It runs **only** these 4 scripts sequentially (one process at a time, freeing VR
 
 Validated outputs in `<job>`:
 - `_local_camera.json` — focal length & smoothed rotations (static tripod shots auto-locked `static_locked=True`).
-- `_local_humans.json` — per-frame keypoints, `size`, `body_yaw`/`head_yaw`, `seated`, `walking`/`walk_mag`.
+- `_local_humans.json` — per-frame keypoints, `size`, `body_yaw`/`head_yaw` (with pan-gated world-space torso denoising that preserves crisp head/arm micro-motions), `seated`, `stationary` + `world_anchor`, `walking`/`walk_mag` (computed from camera-compensated 3D world speed so camera pans never falsely trigger walking), and edge-crop `sz`/`y` freeze (`x < 0.12*W` or `x > 0.88*W`).
 - `_local_scene.json` — scene type, floor height, doorway/carpet cues, open-vocab props.
 
 **Local Qwen4 replacement / fusion for YOLO human extraction + semantic layout (when `basalt.exe` / local VLM is running)**:
 ```bash
 # Default endpoint: BAIMO_VLM_URL or http://127.0.0.1:8080/v1, model: BAIMO_VLM_MODEL or qwen4
-# Recommended: fuse 30fps YOLO smoothness with Qwen4 missed/aerial/wall-side actors & calibrated head_size (x1.30),
-# adaptive 0.6s slow / 0.3s fast sampling with dynamic max_gap (zero track breaks, NO --max-people cap)
+# Recommended: Qwen4-led semantic/distant-facing + YOLO 30fps foreground arms fusion:
+# - Keeps YOLO's 30fps (x, y, sz) smoothness and real 17-keypoint elbows/wrists for foreground actors
+# - Overrides noisy YOLO yaws on distant/small actors (<24px) with Qwen4 semantic facing (preserves true side profiles!)
+# - Fixes 180-deg front/back YOLO inversions on foreground actors using Qwen4 semantic facing + inherits semantic labels
+# - Appends all Qwen4-only missed/aerial/wall-side actors (adaptive 0.6s/0.3s sampling, zero track breaks, NO --max-people cap)
 python scripts/qwen4_humans.py "<abs-path-to-job>" --merge-yolo
 
 # Pure Qwen4 replacement (no YOLO tracks)
@@ -106,7 +109,7 @@ python scripts/qwen4_extract.py "<abs-path-to-job>"
 3. Write `<job>/build.py` using the 3 reference JSONs + `_qwen4_layout.json` (if present) + visual inspection (do not copy rigid templates). **5 Golden Layout & Staging Rules**:
    - **Rule 1 — Semantic groups + primary actors (never dump raw 2D bbox soup)**: Separate lead/interactive actors (accurate trajectories, actions, facing) from crowd queues/lines (modeled as cohesive 3D rows grounded on the same plane with clean full 10-part rigs). Never miss distant crowds (e.g. aerial shots or wall-side cheer rows) just because a 2D detector dropped them.
    - **Rule 2 — Mandatory `prop_interactions` physical attachment**: Every key interactive prop (umbrella, bag, stretched finish tape, held instrument) must be physically anchored to its owner's hand(s) or stretched between two actors' hands as a sagging/aligned mesh — never leave a prop floating independently beside a character.
-   - **Rule 3 — Unified world ground plane + faction color coding**: Anchor every actor's feet strictly onto one shared floor plane (`pelvis.z = floor_z + 0.93 * scale`, seated `0.48 * scale`) with clear contact shadows (never rely solely on independent per-actor `0.43 * f / size` depth that causes floating midground figures). Keep crowd rows uniformly colored by faction/group and keep lead actor colors stable across shots.
+   - **Rule 3 — Unified world ground plane + edge-crop freeze + stationary world-anchor lock**: Anchor every actor's feet strictly onto one shared floor plane (`pelvis.z = floor_z + 0.93 * scale`, seated `0.48 * scale`) with clear contact shadows (never rely solely on independent per-actor `0.43 * f / size` depth that causes floating midground figures). `extract_humans.py` and `qwen4_humans.py` automatically freeze distorted `sz`/`y` on edge-cropped entry/exit frames (`x < 0.12*W` or `x > 0.88*W`) and emit `stationary: true` + `world_anchor: [wx, wy, wz]`. For **stationary actors revealed by a camera pan** (`stationary=true` / `walking=false`), lock their 3D world `(X, Y, Z)` to their stable interior-frame `world_anchor` in `build.py` (while still animating head/arm/torso motion) so the camera pan reveals them smoothly with zero entry/exit depth-pop or vertical bounce. Keep crowd rows uniformly colored by faction/group and keep lead actor colors stable across shots.
    - **Rule 4 — No artificial actor caps or short-track filters**: Never impose `--max-people` caps or short-track (`a_hi - a_lo < N`) filters that erase subtle gestures, quick entries, clapping, or distant visible subjects.
    - **Rule 5 — Full-pan background continuity (`|yaw| > 10°`)**: Anchor large-pan environments (tents, curved roads, retaining slopes, guardrails, hills, vehicles, tree lines) jointly across **start + mid + end** frames so no part of the background drops out or turns into a flat gray slab during the pan. Give vehicles wheels/windows and trees clean cohesive silhouettes (no floating flattened spheres).
    - **Priority rule — Source video visual > `_local_*.json`**: Whenever visual inspection shows a conflict, override `build.py` to match the source video and record `override_reason` in `vqa_verdict.json` (and matching keyed reason in `<job>/align_overrides.json` when needed to unblock `align_gate.py`).
@@ -120,7 +123,7 @@ python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers auto
 
 ### 4. Automated Alignment Gate + Real Multimodal 3-Role Strict QA (`visual` / `geometry` / `lead`)
 - **Never auto-sign QA with hardcoded text.** Every job must pass the real 4-step gate before final rendering:
-  1. **Automated alignment + camera-direction + facing-direction gate** (checks projected heads vs `_local_humans.json`, head-to-hip size ratio, `avg_bbox` vs `avg_size` inversion, **camera matrix `M.T` transpose / pan-tilt direction**, **and `shoulder.L.x - shoulder.R.x` vs `body_yaw` 180° front/back facing inversions**):
+  1. **Automated alignment + camera-direction + facing-direction + temporal-jitter gate** (checks projected heads vs `_local_humans.json`, head-to-hip size ratio, `avg_bbox` vs `avg_size` inversion, **camera matrix `M.T` transpose / pan-tilt direction**, **shoulder-width vs `body_yaw` 180° front/back facing inversions**, **and `temporal_jitter_check` for edge-entry/exit depth/vertical pop and high-frequency lateral/torso sway**):
 
 ```bash
 python scripts/align_gate.py "<abs-path-to-job>"
