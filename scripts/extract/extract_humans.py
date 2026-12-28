@@ -220,7 +220,7 @@ def _imread(path: Path, flags=cv2.IMREAD_COLOR):
     return cv2.imdecode(buf, flags)
 
 
-def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose.pt", max_actors_per_shot: int = 8):
+def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose.pt", max_actors_per_shot: int | None = None):
     from ultralytics import YOLO
 
     frames_dir = job / "frames"
@@ -243,10 +243,12 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
             sx = CORE_W / float(im.shape[1])
             sy = core_h / float(im.shape[0])
 
+            infer_imgsz = min(1920, max(640, int(math.ceil(max(im.shape[0], im.shape[1]) / 32.0)) * 32))
             results = model.track(
                 im,
                 persist=True,
                 tracker="bytetrack.yaml",
+                imgsz=infer_imgsz,
                 conf=0.18,
                 iou=0.50,
                 verbose=False,
@@ -267,8 +269,6 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
             for tid, xyxy, bconf, kps, kconf in zip(ids, xyxys, bconfs, kps_all, confs_all):
                 tid = int(tid)
                 area = float((xyxy[2] - xyxy[0]) * (xyxy[3] - xyxy[1])) / float(im.shape[0] * im.shape[1])
-                if area < 0.004:
-                    continue
                 hx, hy, sz = _estimate_head_center_and_size(kps, kconf, xyxy, sx, sy, core_h=core_h)
                 byaw, hyaw, hdown = _estimate_yaws(kps, kconf)
                 re_fb = (hx - 0.65 * sz, hy + 1.55 * sz)
@@ -307,21 +307,28 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
         # Stitch broken ByteTrack fragments belonging to the same person (temporal gap <= 45, close XY & size)
         raw_tracks = _stitch_tracklets(raw_tracks, max_gap=45, max_dist_px=48.0, max_size_ratio=1.70)
 
-        # Keep meaningful tracks (shorter threshold for brief cuts so short shots don't lose all actors)
+        # Keep meaningful tracks using dynamic length/area/confidence thresholds instead of hard 12f cutoff
         shot_len = hi - lo + 1
-        min_track_len = 6 if shot_len < 40 else 12
         kept = []
         for tid, frames_map in raw_tracks.items():
-            if len(frames_map) < min_track_len:
-                continue
+            n_f = len(frames_map)
             avg_area = float(np.mean([v["area"] for v in frames_map.values()]))
-            score = len(frames_map) * (avg_area ** 0.5)
-            kept.append((score, tid, frames_map))
+            avg_conf = float(np.mean([v["conf"] for v in frames_map.values()]))
+            keep_track = (
+                (n_f >= 4 and (avg_conf >= 0.55 or avg_area >= 0.04))
+                or (n_f >= 6 and (shot_len < 40 or avg_conf >= 0.40 or avg_area >= 0.015))
+                or (n_f >= 10)
+            )
+            if not keep_track:
+                continue
+            score = n_f * (avg_area ** 0.5) * (0.6 + 0.4 * avg_conf)
+            kept.append((score, tid, frames_map, avg_area, avg_conf))
         kept.sort(key=lambda x: x[0], reverse=True)
-        kept = kept[:max_actors_per_shot]
+        if max_actors_per_shot is not None:
+            kept = kept[:max_actors_per_shot]
 
         actors = []
-        for rank, (score, tid, frames_map) in enumerate(kept):
+        for rank, (score, tid, frames_map, avg_area, avg_conf) in enumerate(kept):
             f_lo = min(frames_map.keys())
             f_hi = max(frames_map.keys())
             # Fill short internal gaps via linear interpolation
@@ -383,17 +390,17 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 mat[:, 2] = np.clip(mat[:, 2], med_sz * 0.78, med_sz * 1.22)
             for col in range(mat.shape[1]):
                 if col in (0, 1):
-                    # Head/root XY position
-                    mat[:, col] = _smooth_series(mat[:, col], sigma=2.5, deadzone=0.55)
+                    # Head/root XY position: lighter smoothing/deadzone to preserve subtle sway & nods
+                    mat[:, col] = _smooth_series(mat[:, col], sigma=1.6, deadzone=0.20)
                 elif col == 2:
-                    # Size controls perspective depth: extra-strong smoothing kills breathing wobble
-                    mat[:, col] = _smooth_series(mat[:, col], sigma=4.5, deadzone=0.35)
+                    # Size controls perspective depth: moderate smoothing kills breathing noise without freezing leans
+                    mat[:, col] = _smooth_series(mat[:, col], sigma=3.0, deadzone=0.15)
                 elif col in (3, 4, 5):
                     # Body/head yaw & pitch: unwrap angles before smoothing to prevent 180/-180 flips
-                    mat[:, col] = _smooth_series(mat[:, col], sigma=3.2, deadzone=0.0, is_angle=True)
+                    mat[:, col] = _smooth_series(mat[:, col], sigma=1.8, deadzone=0.0, is_angle=True)
                 else:
-                    # Arms & wrists fed into IK solver: strong smoothing + deadzone kills forearm tremor
-                    mat[:, col] = _smooth_series(mat[:, col], sigma=2.8, deadzone=0.80)
+                    # Arms & wrists fed into IK solver: preserve small gestures while damping jitter
+                    mat[:, col] = _smooth_series(mat[:, col], sigma=1.4, deadzone=0.25)
             # Clamp size >= 10 (raised to 260 to match close-up safeguard without clipping to 145)
             mat[:, 2] = np.clip(mat[:, 2], 10.0, 260.0)
             rows_dict = {str(fm): [round(float(v), 2) for v in mat[fm - s_lo]] for fm in range(s_lo, s_hi + 1)}
@@ -407,17 +414,38 @@ def extract_humans(job: Path, camera_data: dict, model_name: str = "yolo11m-pose
                 dx = np.diff(mat[:, 0])
                 ds = np.diff(mat[:, 2])
                 speed = float(np.median(np.hypot(dx, ds * 1.8)))
-                is_walking = speed >= 0.42
-                walk_mag = round(float(np.clip(speed / 1.4, 0.35, 0.95)), 2) if is_walking else 0.0
+                is_walking = speed >= 0.30
+                walk_mag = round(float(np.clip(speed / 1.4, 0.30, 0.95)), 2) if is_walking else 0.0
             else:
                 is_walking = False
                 walk_mag = 0.0
+
+            quality_flags = []
+            if avg_area < 0.004:
+                quality_flags.append("tiny_actor")
+            if avg_conf < 0.40:
+                quality_flags.append("low_conf")
+            if len(frames_map) < 10:
+                quality_flags.append("short_track")
+            if full_frac <= 0.35:
+                quality_flags.append("partial_body")
+            coverage = len(frames_map) / float(max(1, s_hi - s_lo + 1))
+            if coverage < 0.50:
+                quality_flags.append("sparse_track")
+            is_tiny = "tiny_actor" in quality_flags
+            pose_reliable = (not is_tiny) and ("low_conf" not in quality_flags)
+            tier = "background" if is_tiny else ("primary" if (rank < 6 or avg_area >= 0.04) else "background")
 
             actors.append({
                 "id": f"s{si}_a{rank}",
                 "track_id": tid,
                 "label": f"角色{rank + 1} · 镜{si + 1:02d}",
                 "color": _assign_palette_color(rank),
+                "tier": tier,
+                "pose_reliable": pose_reliable,
+                "avg_conf": round(avg_conf, 3),
+                "avg_area": round(avg_area, 4),
+                "quality_flags": quality_flags,
                 "active": [s_lo, s_hi],
                 "scale": round(float(np.clip(0.95 + (0.04 if avg_sz > 55 else 0.0), 0.85, 1.05)), 2),
                 "seated": is_seated,

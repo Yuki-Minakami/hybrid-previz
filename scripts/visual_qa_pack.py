@@ -36,26 +36,17 @@ def _read_bgr(path: Path) -> np.ndarray | None:
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
-def _sample_shot_frames(lo: int, hi: int, yaw_span: float, pitch_span: float) -> list[int]:
+def _sample_shot_frames(lo: int, hi: int, yaw_span: float, pitch_span: float, fps: float = 30.0, slow_sec: float = 0.4, fast_sec: float = 0.2) -> list[int]:
+    """Time-based dense sampling: slow_sec (0.4s) for normal/slow shots, fast_sec (0.2s) for fast/large-pan shots."""
     length = hi - lo + 1
     if length <= 1:
         return [lo]
-    if length <= 15:
-        return sorted({lo, (lo + hi) // 2, hi})
-    is_long = length >= 100 or abs(yaw_span) > 10.0 or abs(pitch_span) > 10.0
-    if is_long:
-        pts = [
-            lo,
-            lo + round((hi - lo) * 0.25),
-            lo + round((hi - lo) * 0.50),
-            lo + round((hi - lo) * 0.75),
-            hi,
-        ]
-        # Extra midpoint near 0.90 for fast action pans (catches end-of-shot issues like f136)
-        if abs(yaw_span) > 25.0 or abs(pitch_span) > 15.0:
-            pts.append(lo + round((hi - lo) * 0.90))
-        return sorted(set(pts))
-    return sorted({lo, (lo + hi) // 2, hi})
+    is_fast = abs(yaw_span) > 25.0 or abs(pitch_span) > 15.0
+    step_sec = fast_sec if is_fast else slow_sec
+    eff_step = max(1, int(round(fps * step_sec)))
+    pts = set(range(lo, hi + 1, eff_step))
+    pts.update({lo, lo + (hi - lo) // 2, hi})
+    return sorted(p for p in pts if lo <= p <= hi)
 
 
 def _load_preview_frame(cap: cv2.VideoCapture | None, job: Path, frame_idx: int) -> Image.Image | None:
@@ -89,7 +80,7 @@ def _load_orig_frame(cap: cv2.VideoCapture | None, job: Path, frame_idx: int) ->
     return None
 
 
-def build_vqa_pack(job: Path, tile_w: int = 480) -> dict[str, Any]:
+def build_vqa_pack(job: Path, tile_w: int = 420, slow_sec: float = 0.4, fast_sec: float = 0.2, per_sheet: int = 6) -> dict[str, Any]:
     job = job.resolve()
     aud_path = job / "audit.json"
     if not aud_path.exists():
@@ -97,6 +88,12 @@ def build_vqa_pack(job: Path, tile_w: int = 480) -> dict[str, Any]:
     aud = json.loads(aud_path.read_text(encoding="utf-8"))
     src = json.loads((job / "source.json").read_text(encoding="utf-8-sig"))
     num_frames = int(src["num_frames"])
+    fps_raw = str(src.get("fps", "30"))
+    if "/" in fps_raw:
+        n, d = fps_raw.split("/", 1)
+        fps = float(n) / max(1e-6, float(d))
+    else:
+        fps = float(fps_raw)
     starts = [int(x) for x in src.get("starts", [0])]
     cam_path = job / "_local_camera.json"
     cam_shots: dict[int, dict[str, Any]] = {}
@@ -120,7 +117,7 @@ def build_vqa_pack(job: Path, tile_w: int = 480) -> dict[str, Any]:
             csh = cam_shots.get(s_idx, {})
             yaw_span = float(csh.get("yaw_span_deg", 0.0) or 0.0)
             pitch_span = float(csh.get("pitch_span_deg", 0.0) or 0.0)
-            frames = _sample_shot_frames(lo, hi, yaw_span, pitch_span)
+            frames = _sample_shot_frames(lo, hi, yaw_span, pitch_span, fps=fps, slow_sec=slow_sec, fast_sec=fast_sec)
 
             pairs: list[tuple[int, Image.Image, Image.Image]] = []
             for fi in frames:
@@ -141,40 +138,46 @@ def build_vqa_pack(job: Path, tile_w: int = 480) -> dict[str, Any]:
             th = pairs[0][1].height
             hdr_h = 34
             pad = 6
-            sheet_w = len(pairs) * tile_w + (len(pairs) - 1) * pad
-            sheet_h = hdr_h + th * 2 + pad
-            sheet = Image.new("RGB", (sheet_w, sheet_h), (24, 24, 28))
-            draw = ImageDraw.Draw(sheet)
+            chunks = [pairs[i : i + max(1, per_sheet)] for i in range(0, len(pairs), max(1, per_sheet))]
+            for ci, chunk in enumerate(chunks):
+                sheet_w = len(chunk) * tile_w + (len(chunk) - 1) * pad
+                sheet_h = hdr_h + th * 2 + pad
+                sheet = Image.new("RGB", (sheet_w, sheet_h), (24, 24, 28))
+                draw = ImageDraw.Draw(sheet)
 
-            title = (
-                f"Shot {s_idx} [{lo}..{hi}]  |  yaw={yaw_span:+.1f} deg  pitch={pitch_span:+.1f} deg"
-                f"  |  TOP=Original  BOTTOM=Previz"
-            )
-            draw.text((8, 9), title, fill=(245, 245, 245))
+                part_tag = f"  [part {ci+1}/{len(chunks)}]" if len(chunks) > 1 else ""
+                title = (
+                    f"Shot {s_idx} [{lo}..{hi}]{part_tag}  |  yaw={yaw_span:+.1f} deg  pitch={pitch_span:+.1f} deg"
+                    f"  |  TOP=Original  BOTTOM=Previz"
+                )
+                draw.text((8, 9), title, fill=(245, 245, 245))
 
-            for col, (fi, im_o, im_p) in enumerate(pairs):
-                x = col * (tile_w + pad)
-                sheet.paste(im_o, (x, hdr_h))
-                sheet.paste(im_p, (x, hdr_h + th + pad))
-                draw.rectangle((x, hdr_h, x + 78, hdr_h + 22), fill=(0, 0, 0))
-                draw.text((x + 6, hdr_h + 5), f"f{fi:04d}", fill=(255, 230, 120))
+                for col, (fi, im_o, im_p) in enumerate(chunk):
+                    x = col * (tile_w + pad)
+                    sheet.paste(im_o, (x, hdr_h))
+                    sheet.paste(im_p, (x, hdr_h + th + pad))
+                    draw.rectangle((x, hdr_h, x + 78, hdr_h + 22), fill=(0, 0, 0))
+                    draw.text((x + 6, hdr_h + 5), f"f{fi:04d}", fill=(255, 230, 120))
 
-            dest = folder / f"vqa_shot_{s_idx:02d}.jpg"
-            sheet.save(dest, quality=92)
-            rel = dest.relative_to(job).as_posix()
-            sheets.append(dict(
-                shot_index=s_idx,
-                start=lo,
-                end=hi,
-                yaw_span_deg=round(yaw_span, 2),
-                pitch_span_deg=round(pitch_span, 2),
-                frames=[p[0] for p in pairs],
-                file=rel,
-                path=str(dest),
-                first=pairs[0][0],
-                last=pairs[-1][0],
-                sha256=white.digest(dest),
-            ))
+                fname = f"vqa_shot_{s_idx:02d}.jpg" if len(chunks) == 1 else f"vqa_shot_{s_idx:02d}_p{ci+1:02d}.jpg"
+                dest = folder / fname
+                sheet.save(dest, quality=92)
+                rel = dest.relative_to(job).as_posix()
+                sheets.append(dict(
+                    shot_index=s_idx,
+                    part=ci + 1,
+                    parts=len(chunks),
+                    start=lo,
+                    end=hi,
+                    yaw_span_deg=round(yaw_span, 2),
+                    pitch_span_deg=round(pitch_span, 2),
+                    frames=[p[0] for p in chunk],
+                    file=rel,
+                    path=str(dest),
+                    first=chunk[0][0],
+                    last=chunk[-1][0],
+                    sha256=white.digest(dest),
+                ))
     finally:
         if cap is not None:
             cap.release()
@@ -227,9 +230,12 @@ def build_vqa_pack(job: Path, tile_w: int = 480) -> dict[str, Any]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("job_dir", type=Path)
-    ap.add_argument("--tile-w", type=int, default=480)
+    ap.add_argument("--tile-w", type=int, default=420)
+    ap.add_argument("--slow-sec", type=float, default=0.4, help="Sampling interval (sec) for normal/slow shots")
+    ap.add_argument("--fast-sec", type=float, default=0.2, help="Sampling interval (sec) for fast/large-pan shots")
+    ap.add_argument("--per-sheet", type=int, default=6, help="Columns per comparison sheet")
     args = ap.parse_args()
-    manifest = build_vqa_pack(args.job_dir, tile_w=args.tile_w)
+    manifest = build_vqa_pack(args.job_dir, tile_w=args.tile_w, slow_sec=args.slow_sec, fast_sec=args.fast_sec, per_sheet=args.per_sheet)
     print(f"VQA_PACK_READY {manifest['job']} | sheets={len(manifest['sheets'])} | align={manifest['align_gate']['status']}")
     for s in manifest["sheets"]:
         print(f"  shot {s['shot_index']:02d} [{s['start']}..{s['end']}] yaw={s['yaw_span_deg']:+.1f} pitch={s['pitch_span_deg']:+.1f} -> {s['path']}")

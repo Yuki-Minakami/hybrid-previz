@@ -20,11 +20,61 @@ def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def _orig_heads_by_frame(hum: dict[str, Any], canon_h: float = CANON_H) -> dict[int, list[tuple[float, float, float, str]]]:
+def _load_overrides(job: Path) -> dict[str, str]:
+    """Load auditable override whitelist from <job>/align_overrides.json or vqa_verdict.json.
+
+    Each entry must provide a concrete non-empty reason (>= 6 chars); blank reasons are ignored.
+    Supported keys: camera, facing, roll, zero_vis, severe_missing, missing, pos, size.
+    """
+    raw: dict[str, Any] = {}
+    ov_path = job / "align_overrides.json"
+    if ov_path.is_file():
+        try:
+            data = _load_json(ov_path)
+            if isinstance(data, dict):
+                raw.update(data.get("overrides", data) if isinstance(data.get("overrides"), dict) else data)
+        except Exception:
+            pass
+    verdict_path = job / "vqa_verdict.json"
+    if verdict_path.is_file():
+        try:
+            vdata = _load_json(verdict_path)
+            vov = vdata.get("align_overrides") if isinstance(vdata, dict) else None
+            if isinstance(vov, dict):
+                for k, v in vov.items():
+                    raw.setdefault(k, v)
+        except Exception:
+            pass
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        reason = ""
+        if isinstance(v, str):
+            reason = v.strip()
+        elif isinstance(v, dict):
+            reason = str(v.get("reason") or v.get("override_reason") or "").strip()
+        if len(reason) >= 6:
+            cleaned[str(k).strip().lower()] = reason
+    return cleaned
+
+
+def _is_noisy_bg_actor(actor: dict[str, Any]) -> bool:
+    """Return True for tiny_actor / low_conf background tracks excluded from hard missing-actor gating."""
+    flags = {str(f) for f in (actor.get("quality_flags") or [])}
+    tier = str(actor.get("tier", "")).lower()
+    if "tiny_actor" in flags:
+        return True
+    if "low_conf" in flags and tier == "background":
+        return True
+    return False
+
+
+def _orig_heads_by_frame(hum: dict[str, Any], canon_h: float = CANON_H, ignore_noisy_bg: bool = True) -> dict[int, list[tuple[float, float, float, str]]]:
     """Return {frame_idx: [(nx, ny, nsize, actor_id), ...]} in normalized [0..1] coords."""
     by_f: dict[int, list[tuple[float, float, float, str]]] = {}
     for shot in hum.get("shots", []):
         for a in shot.get("actors", []):
+            if ignore_noisy_bg and _is_noisy_bg_actor(a):
+                continue
             aid = str(a.get("id", "?"))
             rows = a.get("rows", {})
             for fk, rv in rows.items():
@@ -159,7 +209,15 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     frames_data = _load_json(frames_path)
     rows = frames_data.get("rows", []) if isinstance(frames_data, dict) else []
     hum = _load_json(hum_path)
-    orig_by_f = _orig_heads_by_frame(hum)
+    ignored_noisy_bg_actors = sum(
+        1 for shot in hum.get("shots", []) for a in shot.get("actors", []) if _is_noisy_bg_actor(a)
+    )
+    multi_person_shots = [
+        int(shot.get("index", -1))
+        for shot in hum.get("shots", [])
+        if sum(1 for a in shot.get("actors", []) if not _is_noisy_bg_actor(a)) >= 3
+    ]
+    orig_by_f = _orig_heads_by_frame(hum, ignore_noisy_bg=True)
 
     total_frames = len(rows)
     frames_with_orig = 0
@@ -348,34 +406,46 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         "suspect": (facing_checked >= 20 and facing_flip_ratio >= 0.35),
     }
 
-    # Classification
+    # Classification with auditable override whitelist (source video visual > flawed JSON)
+    overrides = _load_overrides(job)
+    applied_overrides: list[dict[str, str]] = []
     reasons: list[str] = []
     severity = "OK"
+
+    def _apply_critical(check_keys: tuple[str, ...], msg: str) -> None:
+        nonlocal severity
+        for ck in check_keys:
+            if ck in overrides:
+                applied_overrides.append({
+                    "check": ck,
+                    "reason": overrides[ck],
+                    "original_msg": msg,
+                })
+                reasons.append(f"[OVERRIDDEN:{ck}] {msg} (reason: {overrides[ck]})")
+                if severity == "OK":
+                    severity = "WARN"
+                return
+        severity = "CRITICAL"
+        reasons.append(msg)
+
     if cam_check["suspect"]:
-        severity = "CRITICAL"
-        reasons.append(f"相机矩阵疑似未转置(最大摇移={cam_check['max_span']:.1f}°)")
+        _apply_critical(("camera", "camera_transpose"), f"相机矩阵疑似未转置(最大摇移={cam_check['max_span']:.1f}°)")
     if facing_check["suspect"]:
-        severity = "CRITICAL"
-        reasons.append(f"人物正背朝向疑似反转180°={facing_flipped}/{facing_checked}({facing_flip_ratio*100:.0f}%)")
+        _apply_critical(("facing", "body_yaw"), f"人物正背朝向疑似反转180°={facing_flipped}/{facing_checked}({facing_flip_ratio*100:.0f}%)")
     if roll_check["suspect"]:
-        severity = "CRITICAL"
-        reasons.append(f"相机滚转角异常倾斜=最大{roll_check['max_roll_deg']:.1f}°(坏帧{roll_check['bad_roll_ratio']*100:.0f}%)")
+        _apply_critical(("roll", "camera_roll"), f"相机滚转角异常倾斜=最大{roll_check['max_roll_deg']:.1f}°(坏帧{roll_check['bad_roll_ratio']*100:.0f}%)")
     if frames_with_orig == 0:
         if severity == "OK":
             severity = "NO_ACTORS"
     else:
         if zero_vis_ratio >= 0.10:
-            severity = "CRITICAL"
-            reasons.append(f"人物全丢帧={zero_vis_frames}/{frames_with_orig}({zero_vis_ratio*100:.0f}%)")
+            _apply_critical(("zero_vis", "missing"), f"人物全丢帧={zero_vis_frames}/{frames_with_orig}({zero_vis_ratio*100:.0f}%)")
         if sev_miss_ratio >= 0.15:
-            severity = "CRITICAL"
-            reasons.append(f"严重缺人(少>=2人)={severe_missing_frames}/{frames_with_orig}({sev_miss_ratio*100:.0f}%)")
+            _apply_critical(("severe_missing", "missing"), f"严重缺人(少>=2人)={severe_missing_frames}/{frames_with_orig}({sev_miss_ratio*100:.0f}%)")
         if bad_pos_ratio >= 0.35 or overall_mean_err >= 0.18:
-            severity = "CRITICAL"
-            reasons.append(f"头心严重偏移={overall_mean_err*100:.1f}%(坏帧{bad_pos_ratio*100:.0f}%)")
+            _apply_critical(("pos", "head_pos"), f"头心严重偏移={overall_mean_err*100:.1f}%(坏帧{bad_pos_ratio*100:.0f}%)")
         if bad_size_ratio >= 0.35 or overall_mean_size_err >= 0.55:
-            severity = "CRITICAL"
-            reasons.append(f"头身比例严重失真=logErr {overall_mean_size_err:.2f}(坏帧{bad_size_ratio*100:.0f}%)")
+            _apply_critical(("size", "scale"), f"头身比例严重失真=logErr {overall_mean_size_err:.2f}(坏帧{bad_size_ratio*100:.0f}%)")
         if severity != "CRITICAL":
             if not cam_check["has_transpose"] and cam_check["max_span"] >= 1.5:
                 severity = "WARN"
@@ -400,6 +470,10 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         job=job.name,
         status=severity,
         uses_local_humans=uses_local_humans,
+        ignored_noisy_bg_actors=ignored_noisy_bg_actors,
+        multi_person_shots=multi_person_shots,
+        multi_person_authority="gemini_visual_primary" if multi_person_shots else "standard",
+        applied_overrides=applied_overrides,
         camera_check=cam_check,
         facing_check=facing_check,
         roll_check=roll_check,

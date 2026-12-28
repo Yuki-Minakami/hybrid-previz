@@ -85,11 +85,31 @@ Validated outputs in `<job>`:
 - `_local_humans.json` — per-frame keypoints, `size`, `body_yaw`/`head_yaw`, `seated`, `walking`/`walk_mag`.
 - `_local_scene.json` — scene type, floor height, doorway/carpet cues, open-vocab props.
 
+**Local Qwen4 replacement / fusion for YOLO human extraction + semantic layout (when `basalt.exe` / local VLM is running)**:
+```bash
+# Default endpoint: BAIMO_VLM_URL or http://127.0.0.1:8080/v1, model: BAIMO_VLM_MODEL or qwen4
+# Recommended: fuse 30fps YOLO smoothness with Qwen4 missed/aerial/wall-side actors & calibrated head_size (x1.30),
+# adaptive 0.6s slow / 0.3s fast sampling with dynamic max_gap (zero track breaks, NO --max-people cap)
+python scripts/qwen4_humans.py "<abs-path-to-job>" --merge-yolo
+
+# Pure Qwen4 replacement (no YOLO tracks)
+python scripts/qwen4_humans.py "<abs-path-to-job>"
+
+# Per-shot 3D spatial & prop-interaction blueprint (_qwen4_layout.json)
+python scripts/qwen4_extract.py "<abs-path-to-job>"
+```
+`qwen4_humans.py` outputs a schema-identical `_local_humans.json` (14-element smoothed rows, circular yaw interpolation, no `--max-people` cap, no short-track dropping). **`build.py` MUST bind these real per-frame trajectories** (applying unified ground-plane clamping and `cam_rel_rot()` on top) — never discard `_local_humans.json` to hand-place static standing proxies. `pass_3qa.py` rejects `uses_local_humans=false` and blanket `align_overrides` (`>= 3` core axes).
+
 ### 3. Write Clean `build.py` & Render Preview
 1. Read [scripts/pipeline/prompts/build.md](scripts/pipeline/prompts/build.md), [scripts/pipeline/prompts/验收基线.md](scripts/pipeline/prompts/验收基线.md), and [references/hard-redlines.md](references/hard-redlines.md).
-2. Visually inspect key source frames for every shot (for long shots `>= 100` frames, inspect **start / 1/4 / mid / 3/4 / end**).
-3. Write `<job>/build.py` using the 3 reference JSONs + visual inspection (do not copy rigid templates). **Mandatory actor-staging rules**:
-   - Load and bind `_local_humans.json` directly (never substitute pure hand-guessed 3D coordinates or truncated `active` windows).
+2. Visually inspect key source frames for every shot (for long shots `>= 100` frames or large pans `|yaw| > 10°`, inspect **start / 1/4 / mid / 3/4 / end**).
+3. Write `<job>/build.py` using the 3 reference JSONs + `_qwen4_layout.json` (if present) + visual inspection (do not copy rigid templates). **5 Golden Layout & Staging Rules**:
+   - **Rule 1 — Semantic groups + primary actors (never dump raw 2D bbox soup)**: Separate lead/interactive actors (accurate trajectories, actions, facing) from crowd queues/lines (modeled as cohesive 3D rows grounded on the same plane with clean full 10-part rigs). Never miss distant crowds (e.g. aerial shots or wall-side cheer rows) just because a 2D detector dropped them.
+   - **Rule 2 — Mandatory `prop_interactions` physical attachment**: Every key interactive prop (umbrella, bag, stretched finish tape, held instrument) must be physically anchored to its owner's hand(s) or stretched between two actors' hands as a sagging/aligned mesh — never leave a prop floating independently beside a character.
+   - **Rule 3 — Unified world ground plane + faction color coding**: Anchor every actor's feet strictly onto one shared floor plane (`pelvis.z = floor_z + 0.93 * scale`, seated `0.48 * scale`) with clear contact shadows (never rely solely on independent per-actor `0.43 * f / size` depth that causes floating midground figures). Keep crowd rows uniformly colored by faction/group and keep lead actor colors stable across shots.
+   - **Rule 4 — No artificial actor caps or short-track filters**: Never impose `--max-people` caps or short-track (`a_hi - a_lo < N`) filters that erase subtle gestures, quick entries, clapping, or distant visible subjects.
+   - **Rule 5 — Full-pan background continuity (`|yaw| > 10°`)**: Anchor large-pan environments (tents, curved roads, retaining slopes, guardrails, hills, vehicles, tree lines) jointly across **start + mid + end** frames so no part of the background drops out or turns into a flat gray slab during the pan. Give vehicles wheels/windows and trees clean cohesive silhouettes (no floating flattened spheres).
+   - **Priority rule — Source video visual > `_local_*.json`**: Whenever visual inspection shows a conflict, override `build.py` to match the source video and record `override_reason` in `vqa_verdict.json` (and matching keyed reason in `<job>/align_overrides.json` when needed to unblock `align_gate.py`).
    - Call per-actor visibility windowing (`key_actor_window`) **after** `key_stage_visibility(g)` so stage-level keyframes do not overwrite actor active ranges.
 4. Execute `build` and `preview` using the portable pipeline wrapper (do **not** use `uv run`):
 
@@ -106,15 +126,23 @@ python scripts/route1_pipeline.py preview "<abs-path-to-job>" --workers auto
 python scripts/align_gate.py "<abs-path-to-job>"
 ```
 
-     Exit code `1` (`CRITICAL`: `camera_check.suspect`, `facing_check.suspect`, `zero_vis >= 10%`, `severe_missing (orig>=2, rend<=orig-2) >= 15%`, `mean_err >= 18%` / `bad_pos >= 35%`, or `logErr >= 0.55` / `bad_size >= 35%`) **blocks QA** until `build.py` is fixed and `preview` is re-run (only override for verified non-human CU/insert false positives or intentional `sz` fixes).
-  2. **Generate per-shot multimodal comparison sheets** (top = original, bottom = previz; **start / 1/4 / mid / 3/4 / end** for shots `>= 100f` or `|yaw/pitch| > 10°`, plus **90%** for fast pans `|yaw| > 25°` or `|pitch| > 15°`):
+     Exit code `1` (`CRITICAL`: `camera_check.suspect`, `facing_check.suspect`, `zero_vis >= 10%`, `severe_missing (orig>=2, rend<=orig-2) >= 15%`, `mean_err >= 18%` / `bad_pos >= 35%`, or `logErr >= 0.55` / `bad_size >= 35%`) **blocks QA** until `build.py` is fixed and `preview` is re-run. If a `CRITICAL` trigger is caused by a **verified extractor defect** (e.g., non-human CU false positive, inverted `body_yaw`, flattened subtle motion, or wrong `sz`), add an explicit auditable entry (`{"<key>": {"reason": "<>=6 chars explaining source conflict>"}}`, keys: `missing`/`zero_vis`/`severe_missing`/`pos`/`size`/`facing`/`camera`/`roll`) to `<job>/align_overrides.json` or `vqa_verdict.json` (`align_overrides`) so the override is logged in `applied_overrides` instead of silently bypassing the gate.
+  2. **Generate dense 0.4s / 0.2s per-shot multimodal comparison sheets** (top = original, bottom = previz; **0.4s** interval for normal/slow shots, **0.2s** interval for fast/large-pan shots `|yaw| > 25°` or `|pitch| > 15°`, auto-split into 6-column sheets `vqa_shot_XX_p01.jpg`, ...):
 
 ```bash
 python scripts/visual_qa_pack.py "<abs-path-to-job>"
 ```
 
      Outputs `audit/<latest>/vqa_shot_*.jpg`, `vqa_manifest.json`, and a `PENDING` `vqa_verdict.template.json`.
-  3. **Real multimodal visual inspection**: Open **every** `vqa_shot_*.jpg` sheet with your multimodal image reader (e.g., `read_file` or a local VLM reviewer). Check pan/tilt direction, prop side/occlusion, ground/seat contact, and clipping. Write `<job>/vqa_verdict.json` with a real `reviewer` ID, matching `project_sha256` / `preview_sha256` / `audit_sha256`, per-shot `action` (`"pass" | "patch" | "rebuild_shot"`), `inspected_sheets`, concrete visual `summary` (`>= 8` chars), and integer `scores` (`motion` / `framing` / `camera` / `physics`, all `>= 90`).
+  3. **Zero-Skipped-Sheets Independent Blind Multimodal QA (NEVER self-approve!)**:
+     - The agent that wrote or patched `build.py` **MUST NOT** inspect and self-sign `vqa_verdict.json` in the same context. Always spawn a **fresh, read-only blind reviewer subagent** (Antigravity: `invoke_subagent` with `research` role; Codex/Claude Code: separate subagent or fresh session).
+     - **Zero-skipping rule**: Provide **100% of the sheets listed in `vqa_manifest.json`** (NEVER omit parts). `pass_3qa.py` automatically rejects any verdict missing even a single sheet.
+     - **Strict blind-isolation contract**:
+       - **Provide ONLY**: ALL `audit/<latest>/vqa_shot_*.jpg` paths from `vqa_manifest.json`, [references/hard-redlines.md](references/hard-redlines.md), and the `project_sha256` / `preview_sha256` / `audit_sha256` values.
+       - **NEVER provide**: `build.py` source code, prior patch notes/justifications, or `align_gate` pass scores (prevents automation bias and self-review leniency).
+     - **Mandatory rejection triggers**: Any `major` defect (fake flat gray wall / missing architecture, floating or sunken feet, wrong pan/tilt direction, visor front/back inversion, **missing live motion / static standing proxies where source actors are walking, running, hugging, or bending**, missing key actors/props, floating unattached held prop, or obvious torso/arm clipping) or any score `< 90` **must** return `"patch"` or `"rebuild_shot"` with concrete `frame + region + defect`.
+     - **Re-review loop**: After the authoring agent patches `build.py` and re-renders `preview`, spawn a **new** blind reviewer subagent (do not reuse the previous reviewer context). Escalate to `rebuild_shot` after 2 consecutive failed `patch` rounds.
+     - Only when every shot returns `"pass"` and all 4 integer scores (`motion` / `framing` / `camera` / `physics`) are `>= 90`, write `<job>/vqa_verdict.json` with a real `reviewer` ID, matching sha256 hashes, `inspected_sheets`, concrete visual `summary` (`>= 8` chars), and `override_reason` where applicable.
   4. **Write & verify 3-role QA reports from the real verdict** (`pass_3qa.py` refuses silent auto-sign unless `--verdict` is provided):
 
 ```bash
@@ -131,6 +159,7 @@ python scripts/pass_3qa.py "<root-dir>" "<job-name>" --verdict "<abs-path-to-job
 python scripts/route1_pipeline.py final "<abs-path-to-job>" --workers auto
 python scripts/route1_pipeline.py publish "<abs-path-to-job>" --delivery-root "<abs-path-to-delivery>"
 ```
+- **Always export QA comparison sheets after QA passes**: Copy every `audit/<latest>/vqa_shot_*.jpg` sheet (along with `probe_compare.jpg`, `vqa_manifest.json`, and `vqa_verdict.json`) into `<delivery-root>/qa_sheets/` so all final deliverables and visual QA evidence live together in one directory.
 
 ---
 
@@ -146,4 +175,4 @@ Use its `recommendations` to drive concurrency across each stage, and **re-probe
 
 - **Extraction (`extract_concurrency`)**: Scales with per-GPU free VRAM (vs ~4.5 GB FP32 SAM2 peak + reserve), live GPU utilization, usable RAM (~3.5 GB/job), and free CPU cores. Automatically drops to `1` when sharing a GPU with a resident local VLM or when GPU utilization `>= 85%`, and scales up aggressively when GPU/RAM/CPU are idle.
 - **Blender OptiX rendering (`render_gpu_jobs` / `render_workers_per_gpu`)**: `route1_pipeline.py` serializes GPU renders per `_gpu.lock` and defaults to `--workers auto`, which invokes `hardware_probe.py` at launch to pick `1–4` workers based on live VRAM, GPU utilization, RAM, and CPU headroom.
-- **Agent code-writing / QA (`agent_qa_concurrency`)**: Scales up dynamically to the maximum safe count supported by live free CPU cores and usable RAM (respecting API rate limits). Keep pipelining: overlap extraction, `build.py` authoring/QA, and GPU rendering across different jobs to keep hardware busy.
+- **Agent code-writing / Blind QA (`agent_qa_concurrency`)**: Scales up dynamically to the maximum safe count supported by live free CPU cores and usable RAM (respecting API rate limits). **Recommended batch pipeline**: keep a lightweight coordinator dispatching 4 overlapping pools per isolated `<job>` directory: (1) **Extract** (`extract_camera.py` + `qwen4_humans.py` / `qwen4_extract.py`), (2) **Authoring** (`build.py` subagent), (3) **GPU Render** (`_gpu.lock` via `route1_pipeline.py preview --workers auto`), and (4) **Blind QA** (fresh read-only subagent inspecting `vqa_shot_*.jpg` — uses zero VRAM and overlaps freely with extraction and rendering). Jobs rejected by Blind QA loop back to Authoring (`rebuild_shot` after 2 failed `patch` rounds) and are re-checked by a **new** blind reviewer subagent; passed jobs proceed to final 1080p rendering.

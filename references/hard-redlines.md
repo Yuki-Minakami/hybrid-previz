@@ -23,3 +23,11 @@
      2. **Camera pan/tilt direction** (matches source start/mid/end?)
      3. **Actor count & phantom detections** (no missing real subjects, no wall-photo/edge phantoms?)
      4. **Clipping & ground/seat contact** (no overlapping torsos/arms, no floating or sunken legs?)
+8. **NEVER discard real per-frame tracks for static hand-placed mannequins (`major`)**:
+   - `build.py` MUST load and bind real per-frame trajectories from `_local_humans.json` (Qwen4 / YOLO-merged) for all dynamic subjects (runners, crossing officials, hugging/embracing pairs, bending staff, passing background pedestrians).
+   - Replacing live moving actors with static standing proxies just to make frames look clean — or using blanket `align_overrides` (`>= 3` core axes) to bypass `align_gate.py` — is strictly forbidden and **must be marked `major` and rejected**.
+   - Use unified ground-plane clamping (`pelvis.z = floor_z + 0.93 * scale`) and `cam_rel_rot()` ON TOP OF real per-frame trajectories rather than throwing trajectories away.
+9. **Zero-skipped-sheets independent blind QA**:
+   - `visual_qa_pack.py` samples at **0.4s (normal/slow)** and **0.2s (fast/large-pan)** intervals.
+   - The independent blind reviewer subagent MUST inspect **100% of the sheets listed in `vqa_manifest.json`** (zero skipping). `pass_3qa.py` rejects any verdict missing even one sheet.
+   - Any shot where the source shows clear live action (hugging, crossing, bending, walking past) while the previz stands frozen **must be marked `major` and rejected**.

@@ -24,7 +24,14 @@ import white  # noqa: E402
 import quality  # noqa: E402
 
 
-def _validate_verdict(verdict: dict[str, Any], expected_shots: int, proj_sha: str, prev_sha: str, aud_sha: str) -> None:
+def _validate_verdict(
+    verdict: dict[str, Any],
+    expected_shots: int,
+    proj_sha: str,
+    prev_sha: str,
+    aud_sha: str,
+    required_sheets: list[str] | None = None,
+) -> None:
     reviewer = str(verdict.get("reviewer", "")).strip()
     if not reviewer or reviewer.upper().startswith("PENDING") or reviewer.lower() in {"auto", "script", "fake", "bypass"}:
         raise RuntimeError(f"REAL_VQA_REQUIRED: invalid reviewer='{reviewer}' (must be a real multimodal reviewer)")
@@ -41,18 +48,41 @@ def _validate_verdict(verdict: dict[str, Any], expected_shots: int, proj_sha: st
         if not isinstance(val, int) or val < 90:
             raise RuntimeError(f"VQA_SCORE_FAIL: {ax}={val} (must be int >= 90)")
 
+    # Forbid blanket overrides that bypass the entire real per-frame tracking layer
+    ov = verdict.get("align_overrides") or {}
+    core_ov = {k for k in ov if k in {"missing", "zero_vis", "severe_missing", "pos", "size", "facing"}}
+    if len(core_ov) >= 3:
+        raise RuntimeError(
+            f"BLANKET_ALIGN_OVERRIDE_FORBIDDEN: overriding {sorted(core_ov)} (>=3 core axes) bypasses real per-frame tracking. "
+            "Bind real _local_humans.json trajectories instead of static hand-placed mannequins."
+        )
+
     shots = verdict.get("shots", [])
     if len(shots) < expected_shots:
         raise RuntimeError(f"VQA_INCOMPLETE_SHOTS: got {len(shots)} shots, expected {expected_shots}")
+    inspected_names: set[str] = set()
     for sh in shots:
         idx = sh.get("index")
         act = str(sh.get("action", "")).strip()
         if act != "pass":
             raise RuntimeError(f"VQA_SHOT_REJECTED: shot {idx} action='{act}' defects={sh.get('defects', [])}")
-        if not sh.get("inspected_sheets"):
+        sh_sheets = sh.get("inspected_sheets") or []
+        if not sh_sheets:
             raise RuntimeError(f"VQA_NO_EVIDENCE: shot {idx} missing inspected_sheets")
+        for s_item in sh_sheets:
+            inspected_names.add(Path(str(s_item)).name)
         if len(str(sh.get("summary", "")).strip()) < 8:
             raise RuntimeError(f"VQA_EMPTY_SUMMARY: shot {idx} summary must be >= 8 chars describing actual visual check")
+
+    # Zero-skipped-sheets enforcement: EVERY sheet in vqa_manifest.json must be inspected
+    if required_sheets:
+        req_names = {Path(str(x)).name for x in required_sheets}
+        missing_sheets = sorted(req_names - inspected_names)
+        if missing_sheets:
+            raise RuntimeError(
+                f"VQA_SKIPPED_SHEETS: blind reviewer skipped {len(missing_sheets)}/{len(req_names)} sheets: "
+                f"{missing_sheets[:6]} (ALL 0.4s/0.2s sheets MUST be inspected, zero skipping allowed)"
+            )
 
 
 def pass_job(
@@ -69,6 +99,11 @@ def pass_job(
     if not allow_align_override:
         import align_gate
         ok, rep = align_gate.gate_job(job)
+        if not rep.get("uses_local_humans", True) and rep.get("frames_with_orig", 0) > 0:
+            raise RuntimeError(
+                f"ALIGN_GATE_FAILED {job_name}: build.py does NOT load/bind _local_humans.json "
+                "(discarding real per-frame tracks for static hand-placed mannequins is forbidden)."
+            )
         if not ok:
             raise RuntimeError(
                 f"ALIGN_GATE_FAILED {job_name}: status={rep['status']} reasons={rep.get('reasons')} "
@@ -92,13 +127,19 @@ def pass_job(
     prev_sha = white.digest(job / "preview" / "完整上下对比_低画质.mp4")
     aud_sha = white.digest(aud_path)
 
-    # 2. Mandatory real multimodal visual QA verdict (no silent fake auto-sign)
+    # 2. Mandatory real multimodal visual QA verdict (no silent fake auto-sign, zero skipped sheets)
+    manifest_path = job / "vqa_manifest.json"
+    required_sheets: list[str] = []
+    if manifest_path.exists():
+        _mf_req = json.loads(manifest_path.read_text(encoding="utf-8"))
+        required_sheets = [sh["file"] for sh in _mf_req.get("sheets", []) if sh.get("file")]
+
     verdict: dict[str, Any] | None = None
     if verdict_path is not None:
         if not verdict_path.exists():
             raise FileNotFoundError(f"Verdict file not found: {verdict_path}")
         verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
-        _validate_verdict(verdict, len(shot_list), proj_sha, prev_sha, aud_sha)
+        _validate_verdict(verdict, len(shot_list), proj_sha, prev_sha, aud_sha, required_sheets=required_sheets)
     elif not legacy_auto_sign:
         raise RuntimeError(
             f"REAL_VQA_REQUIRED {job_name}: _pass_3qa.py no longer auto-signs with hardcoded text. "
