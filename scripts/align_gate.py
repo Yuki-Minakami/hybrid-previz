@@ -277,6 +277,108 @@ def _match_error(orig: list[tuple[float, float, float, str]],
     return len(dists), sum(dists) / len(dists), max(dists), size_log_errs
 
 
+_TRACK_ID_RE = re.compile(r"\b(s\d+_[aq]\d+)\b")
+
+
+def _extract_track_id(aname: str) -> str | None:
+    m = _TRACK_ID_RE.search(str(aname or ""))
+    return m.group(1) if m else None
+
+
+def _check_lr_order_swaps(
+    frame_records: list[tuple[int, list[tuple[float, float, float, str]], list[tuple[float, float, float, str]]]],
+    shot_for_frame,
+) -> dict[str, Any]:
+    """Detect sustained left-to-right X-order swaps between explicitly ID-linked actors.
+
+    When build.py names rigs with the source track ID (e.g. 's0_boy_blue · s0_a1'),
+    compare pairwise horizontal ordering (orig_x vs rend_x) on every co-visible frame.
+    """
+    pair_frames: dict[tuple[int, str, str], list[int]] = {}
+    checked_frames = 0
+    for fi, orig, rend in frame_records:
+        if len(orig) < 2 or len(rend) < 2:
+            continue
+        omap = {oid: (ox, oy, osz) for ox, oy, osz, oid in orig}
+        rmap: dict[str, tuple[float, float, float]] = {}
+        for rx, ry, rspan, aname in rend:
+            tid = _extract_track_id(aname)
+            if tid and tid in omap and tid not in rmap:
+                rmap[tid] = (rx, ry, rspan)
+        common = sorted(rmap.keys())
+        if len(common) < 2:
+            continue
+        checked_frames += 1
+        si = shot_for_frame(fi)
+        for i in range(len(common)):
+            for j in range(i + 1, len(common)):
+                a, b = common[i], common[j]
+                odx = omap[a][0] - omap[b][0]
+                rdx = rmap[a][0] - rmap[b][0]
+                if abs(odx) >= 0.08 and abs(rdx) >= 0.06 and (odx * rdx < 0.0):
+                    pair_frames.setdefault((si, a, b), []).append(fi)
+    swaps: list[dict[str, Any]] = []
+    for (si, a, b), flist in sorted(pair_frames.items()):
+        if len(flist) >= 2:
+            swaps.append({
+                "shot": si,
+                "pair": f"{a}<->{b}",
+                "frames": len(flist),
+                "range": [min(flist), max(flist)],
+            })
+    return {
+        "checked_frames": checked_frames,
+        "swap_pairs": swaps,
+        "swap_pair_count": len(swaps),
+        "suspect": len(swaps) > 0,
+    }
+
+
+def _check_local_pos_windows(
+    per_frame_pos: list[tuple[int, int, float]],
+    win_size: int = 24,
+) -> dict[str, Any]:
+    """Detect localized per-shot sliding-window position blowups diluted by global averages."""
+    by_shot: dict[int, list[tuple[int, float]]] = {}
+    for si, fi, mean_d in per_frame_pos:
+        by_shot.setdefault(si, []).append((fi, mean_d))
+    bad_windows: list[dict[str, Any]] = []
+    severe = False
+    for si in sorted(by_shot):
+        pts = sorted(by_shot[si], key=lambda x: x[0])
+        if len(pts) < 6:
+            continue
+        best: dict[str, Any] | None = None
+        i = 0
+        for j in range(len(pts)):
+            while i < j and pts[j][0] - pts[i][0] > win_size:
+                i += 1
+            win = pts[i : j + 1]
+            if len(win) < 6:
+                continue
+            w_mean = sum(d for _, d in win) / len(win)
+            w_bad = sum(1 for _, d in win if d > 0.14) / len(win)
+            if w_mean >= 0.22 and w_bad >= 0.60:
+                if best is None or w_mean > best["mean_err"]:
+                    best = {
+                        "shot": si,
+                        "range": [win[0][0], win[-1][0]],
+                        "samples": len(win),
+                        "mean_err": round(w_mean, 3),
+                        "bad_ratio": round(w_bad, 3),
+                    }
+        if best is not None:
+            bad_windows.append(best)
+            if best["mean_err"] >= 0.28 and best["samples"] >= 10:
+                severe = True
+    return {
+        "window_size": win_size,
+        "bad_windows": bad_windows,
+        "bad_window_count": len(bad_windows),
+        "suspect": severe,
+    }
+
+
 def _detect_bbox_size_inversions(hum: dict[str, Any]) -> list[dict[str, Any]]:
     """Detect shots where _local_humans.json avg_bbox clearly says Actor A is larger/closer
     than Actor B, yet head-width avg_size (which drives core.animated depth!) is inverted
@@ -642,6 +744,27 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     size_err_samples: list[float] = []
     bad_size_frames = 0          # frame has |log(rend_span / exp_span)| > 0.45 (~1.57x off)
     worst_frames: list[dict[str, Any]] = []
+    lr_frame_records: list[tuple[int, list[tuple[float, float, float, str]], list[tuple[float, float, float, str]]]] = []
+    per_frame_pos: list[tuple[int, int, float]] = []
+
+    shot_starts_sorted: list[int] = [0]
+    _src_p = job / "source.json"
+    if _src_p.exists():
+        try:
+            _ss = sorted({int(x) for x in _load_json(_src_p).get("starts", [])})
+            if _ss:
+                shot_starts_sorted = _ss
+        except Exception:
+            pass
+
+    def _shot_for_frame(fidx: int) -> int:
+        s_idx = 0
+        for idx, st in enumerate(shot_starts_sorted):
+            if fidx >= st:
+                s_idx = idx
+            else:
+                break
+        return s_idx
 
     # Track front/back facing agreement: on the approved mannequin, facing camera (-Y)
     # puts shoulder.L on viewer RIGHT (sL.x > sR.x).
@@ -712,8 +835,10 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             severe_missing_frames += 1
 
         _, mean_d, max_d, s_errs = _match_error(orig, rend, canon_h=canon_h, suspect_sz_ids=suspect_sz_ids)
+        lr_frame_records.append((fi, orig, rend))
         if n_r > 0:
             dist_samples.append(mean_d)
+            per_frame_pos.append((_shot_for_frame(fi), fi, mean_d))
         if mean_d > 0.14 and n_r > 0:
             bad_pos_frames += 1
         if s_errs:
@@ -822,13 +947,9 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         "suspect": (facing_checked >= 20 and facing_flip_ratio >= 0.35),
     }
 
-    shot_starts_set: set[int] = set()
-    src_path = job / "source.json"
-    if src_path.exists():
-        try:
-            shot_starts_set = {int(x) for x in _load_json(src_path).get("starts", [])}
-        except Exception:
-            pass
+    shot_starts_set: set[int] = set(shot_starts_sorted)
+    lr_swap_check = _check_lr_order_swaps(lr_frame_records, _shot_for_frame)
+    local_pos_windows = _check_local_pos_windows(per_frame_pos)
     temporal_jitter_check = _check_temporal_jitter(rows, shot_starts_set)
     build_antipatterns = _check_build_antipatterns(job)
 
@@ -861,6 +982,12 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             _apply_critical(("arm_sign", "build_lint"), f"[BUILD_LINT:{_w['kind']}] {_w['msg']}")
     if facing_check["suspect"]:
         _apply_critical(("facing", "body_yaw"), f"人物正背朝向疑似反转180°={facing_flipped}/{facing_checked}({facing_flip_ratio*100:.0f}%)")
+    if lr_swap_check["suspect"]:
+        top_sw = ", ".join(f"镜{s['shot']}:{s['pair']}({s['range'][0]}..{s['range'][1]},{s['frames']}f)" for s in lr_swap_check["swap_pairs"][:3])
+        _apply_critical(("lr_order", "pos"), f"人物左右顺序反转={lr_swap_check['swap_pair_count']}组({top_sw})")
+    if local_pos_windows["suspect"]:
+        top_w = ", ".join(f"镜{w['shot']}({w['range'][0]}..{w['range'][1]},err={w['mean_err']*100:.1f}%)" for w in local_pos_windows["bad_windows"][:3])
+        _apply_critical(("local_pos", "pos"), f"局部滑窗头心严重偏移={local_pos_windows['bad_window_count']}段({top_w})")
     if roll_check["suspect"]:
         _apply_critical(("roll", "camera_roll"), f"相机滚转角异常倾斜=最大{roll_check['max_roll_deg']:.1f}°(坏帧{roll_check['bad_roll_ratio']*100:.0f}%)")
     if temporal_jitter_check["suspect"]:
@@ -890,6 +1017,10 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             if bad_pos_ratio >= 0.20 or overall_mean_err >= 0.13:
                 severity = "WARN"
                 reasons.append(f"局部偏移={overall_mean_err*100:.1f}%(坏帧{bad_pos_ratio*100:.0f}%)")
+            if local_pos_windows["bad_window_count"] > 0 and not local_pos_windows["suspect"]:
+                severity = "WARN"
+                top_w = ", ".join(f"镜{w['shot']}({w['range'][0]}..{w['range'][1]},err={w['mean_err']*100:.1f}%)" for w in local_pos_windows["bad_windows"][:3])
+                reasons.append(f"局部滑窗偏移={local_pos_windows['bad_window_count']}段({top_w})")
             if bad_size_ratio >= 0.18 or overall_mean_size_err >= 0.35:
                 severity = "WARN"
                 reasons.append(f"局部大小偏差=logErr {overall_mean_size_err:.2f}(坏帧{bad_size_ratio*100:.0f}%)")
@@ -921,6 +1052,8 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         suspect_sz_actors=sorted(suspect_sz_ids),
         camera_check=cam_check,
         facing_check=facing_check,
+        lr_swap_check=lr_swap_check,
+        local_pos_windows=local_pos_windows,
         roll_check=roll_check,
         temporal_jitter_check=temporal_jitter_check,
         build_antipatterns=build_antipatterns,
