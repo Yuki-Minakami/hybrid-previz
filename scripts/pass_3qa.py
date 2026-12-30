@@ -33,8 +33,13 @@ def _validate_verdict(
     required_sheets: list[str] | None = None,
 ) -> None:
     reviewer = str(verdict.get("reviewer", "")).strip()
-    if not reviewer or reviewer.upper().startswith("PENDING") or reviewer.lower() in {"auto", "script", "fake", "bypass"}:
-        raise RuntimeError(f"REAL_VQA_REQUIRED: invalid reviewer='{reviewer}' (must be a real multimodal reviewer)")
+    rl = reviewer.lower()
+    _BAD_REV_PREFIX = ("pending", "auto", "script", "fake", "bypass", "user-verified", "user-approved", "self-probe", "manual")
+    if not reviewer or rl.startswith(_BAD_REV_PREFIX) or rl in {"auto", "script", "fake", "bypass"}:
+        raise RuntimeError(
+            f"REAL_VQA_REQUIRED: invalid/non-blind reviewer='{reviewer}' "
+            "(must be an independent blind reviewer ID such as blind-vqa-<job>-r1; user-verified/self-probe/manual are forbidden)"
+        )
     for k, exp in (("project_sha256", proj_sha), ("preview_sha256", prev_sha), ("audit_sha256", aud_sha)):
         got = str(verdict.get(k, "")).strip()
         if got != exp:
@@ -47,6 +52,26 @@ def _validate_verdict(
         val = scores.get(ax)
         if not isinstance(val, int) or val < 90:
             raise RuntimeError(f"VQA_SCORE_FAIL: {ax}={val} (must be int >= 90)")
+
+    # Structured mandatory Blind QA checklist (emitted by upgraded visual_qa_pack.py templates).
+    # When present, ALL 6 booleans MUST be explicitly True or approval is rejected.
+    _REQ_CHECKLIST = (
+        "arms_natural",
+        "no_floating_props",
+        "bg_not_flat_gray",
+        "crowd_facing_ok",
+        "no_actor_clipping",
+        "pan_3seg_ok",
+    )
+    if "checklist" in verdict:
+        cl = verdict.get("checklist")
+        if not isinstance(cl, dict):
+            raise RuntimeError("VQA_CHECKLIST_FAIL: checklist must be a dict of booleans")
+        failed_cl = [k for k in _REQ_CHECKLIST if cl.get(k) is not True]
+        if failed_cl:
+            raise RuntimeError(
+                f"VQA_CHECKLIST_FAIL: blind reviewer did not confirm {failed_cl} (ALL 6 checklist items must be true)"
+            )
 
     # Forbid blanket overrides that bypass the entire real per-frame tracking layer
     ov = verdict.get("align_overrides") or {}
@@ -129,10 +154,19 @@ def pass_job(
 
     # 2. Mandatory real multimodal visual QA verdict (no silent fake auto-sign, zero skipped sheets)
     manifest_path = job / "vqa_manifest.json"
+    if not manifest_path.exists():
+        _aud_mfs = sorted((job / "audit").glob("*/vqa_manifest.json"), key=lambda p: p.stat().st_mtime) if (job / "audit").exists() else []
+        if _aud_mfs:
+            manifest_path = _aud_mfs[-1]
     required_sheets: list[str] = []
     if manifest_path.exists():
-        _mf_req = json.loads(manifest_path.read_text(encoding="utf-8"))
+        _mf_req = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
         required_sheets = [sh["file"] for sh in _mf_req.get("sheets", []) if sh.get("file")]
+    elif not legacy_auto_sign:
+        raise RuntimeError(
+            f"VQA_MANIFEST_REQUIRED {job_name}: missing vqa_manifest.json. "
+            f"Run `visual_qa_pack.py \"{job}\"` before blind QA so zero-skipped-sheets can be enforced."
+        )
 
     verdict: dict[str, Any] | None = None
     if verdict_path is not None:
@@ -254,6 +288,47 @@ def pass_job(
     }
     if persistent_collisions:
         print(f"WARN_PERSISTENT_COLLISIONS {job_name}: {len(persistent_collisions)} pairs >=5f (top={persistent_collisions[:3]})")
+
+    # Hard BVHTree collision gate: do NOT silently wash away severe persistent (>=15f)
+    # cross-actor body/limb clipping or arm/torso/head-vs-structure clipping unless
+    # the blind multimodal reviewer explicitly inspected the collision list (collision_checked=True).
+    _UPPER_KW = ("forearm", "upper_arm", "torso", "head")
+    _STRUCT_KW = ("横木", "栏杆", "栏柱", "桌", "椅", "墙", "门", "车", "柱", "柜", "床", "台阶", "楼梯", "rail", "table", "chair", "wall", "door", "car", "pillar")
+    severe_bvh = []
+    for item in persistent_collisions:
+        fr_cnt = int(item["frames"])
+        if fr_cnt < 15:
+            continue
+        pair_s = item["pair"]
+        if item["actor_actor"]:
+            severe_bvh.append(item)
+        else:
+            pl = pair_s.lower()
+            if any(u in pl for u in _UPPER_KW) and any(st in pl for st in _STRUCT_KW):
+                severe_bvh.append(item)
+
+    # Hard BVHTree collision gate: a bare collision_checked=true NEVER washes away severe
+    # persistent (>=15f) cross-actor clipping. Each waived pair MUST be individually listed
+    # in verdict["collision_waivers"] with a concrete reason (>= 12 chars).
+    waivers_raw = (verdict.get("collision_waivers") if verdict is not None else None) or []
+    waivers: list[tuple[str, str]] = []
+    for _wv in waivers_raw:
+        if isinstance(_wv, dict):
+            _pat = str(_wv.get("pair", "")).strip()
+            _rsn = str(_wv.get("reason", "")).strip()
+            if _pat and len(_rsn) >= 12:
+                waivers.append((_pat.lower(), _rsn))
+
+    unwaived_bvh = [
+        item for item in severe_bvh
+        if not any(pat in item["pair"].lower() for pat, _ in waivers)
+    ]
+    if unwaived_bvh and verdict is not None:
+        top_str = "; ".join(f"{x['pair']} ({x['frames']}f)" for x in unwaived_bvh[:4])
+        raise RuntimeError(
+            f"BVH_COLLISION_GATE_FAILED {job_name}: {len(unwaived_bvh)}/{len(severe_bvh)} severe persistent (>=15f) "
+            f"BVHTree collisions are unwaived (bare collision_checked=true is no longer accepted): {top_str}"
+        )
 
     anchors = {}
     rows = frames_data.get("rows", []) if isinstance(frames_data, dict) else []

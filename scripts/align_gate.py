@@ -23,8 +23,9 @@ def _load_json(path: Path) -> Any:
 def _load_overrides(job: Path) -> dict[str, str]:
     """Load auditable override whitelist from <job>/align_overrides.json or vqa_verdict.json.
 
-    Each entry must provide a concrete non-empty reason (>= 6 chars); blank reasons are ignored.
-    Supported keys: camera, facing, roll, zero_vis, severe_missing, missing, pos, size.
+    Each entry must provide a concrete non-empty reason (>= 12 chars) citing frame/shot/track
+    evidence (e.g. f0447, 镜02, Shot 1, s0_q11); blank or generic excuses are ignored.
+    Supported keys: camera, facing, roll, zero_vis, severe_missing, missing, pos, size, arm_sign.
     """
     raw: dict[str, Any] = {}
     ov_path = job / "align_overrides.json"
@@ -45,6 +46,7 @@ def _load_overrides(job: Path) -> dict[str, str]:
                     raw.setdefault(k, v)
         except Exception:
             pass
+    _EVIDENCE_RE = re.compile(r"(f\d{2,}|镜\s*\d+|shot\s*\d+|s\d+_[aq]\d+|第\s*\d+|frames?\s*\d+)", re.IGNORECASE)
     cleaned: dict[str, str] = {}
     for k, v in raw.items():
         reason = ""
@@ -52,9 +54,39 @@ def _load_overrides(job: Path) -> dict[str, str]:
             reason = v.strip()
         elif isinstance(v, dict):
             reason = str(v.get("reason") or v.get("override_reason") or "").strip()
-        if len(reason) >= 6:
+        if len(reason) >= 12 and _EVIDENCE_RE.search(reason):
             cleaned[str(k).strip().lower()] = reason
     return cleaned
+
+
+def _build_loads_local_humans(build_path: Path) -> bool:
+    """Return True only if build.py actually loads _local_humans.json in code (ignores comments/docstrings)."""
+    if not build_path.exists():
+        return False
+    try:
+        import ast
+        src = build_path.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src)
+    except Exception:
+        return False
+    doc_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", None) or []
+            if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
+                doc_nodes.add(id(body[0].value))
+    mentions_file = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in doc_nodes:
+                continue
+            if "_local_humans.json" in node.value:
+                mentions_file = True
+                break
+    if not mentions_file:
+        return False
+    has_load = bool(re.search(r"(read_text|json\.loads?|open\s*\(|_load_json|load_json)", src))
+    return has_load
 
 
 def _is_noisy_bg_actor(actor: dict[str, Any]) -> bool:
@@ -68,8 +100,117 @@ def _is_noisy_bg_actor(actor: dict[str, Any]) -> bool:
     return False
 
 
-def _orig_heads_by_frame(hum: dict[str, Any], canon_h: float = CANON_H, ignore_noisy_bg: bool = True) -> dict[int, list[tuple[float, float, float, str]]]:
+def _dedup_frame_heads(heads: list[tuple[float, float, float, str]]) -> list[tuple[float, float, float, str]]:
+    """Collapse overlapping duplicate detections (e.g. fused YOLO + Qwen4 double-tracks) in one frame.
+
+    Read-only safeguard so extractor ghost duplicates do not inflate n_orig / severe_missing.
+    """
+    if len(heads) <= 1:
+        return heads
+    # Keep larger / earlier-ordered tracks when two detections occupy the same head-torso column
+    ordered = sorted(heads, key=lambda h: (-h[2], h[3]))
+    kept: list[tuple[float, float, float, str]] = []
+    for ox, oy, osz, oid in ordered:
+        is_dup = False
+        for kx, ky, ksz, _kid in kept:
+            dx = abs(ox - kx)
+            dy = abs(oy - ky)
+            max_sz = max(0.025, osz, ksz)
+            size_ratio = max(osz, ksz) / max(0.01, min(osz, ksz))
+            if size_ratio <= 2.6 and (
+                math.hypot(dx, dy) < max(0.045, max_sz * 0.90)
+                or (dx < max(0.035, max_sz * 0.70) and dy < min(0.16, max_sz * 2.4))
+            ):
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append((ox, oy, osz, oid))
+    return kept
+
+
+def _load_track_exclusions(job: Path) -> list[dict[str, Any]]:
+    """Load per-track/per-frame false-positive exclusions from align_overrides.json or vqa_verdict.json.
+
+    Each entry must be a dict with:
+      - track_id (or track): exact actor track ID from _local_humans.json (e.g. "s1_a0", "s0_a3")
+      - reason: concrete explanation (>= 8 chars)
+      - frames (optional): [lo, hi] inclusive frame range; omitted = entire track
+    Unlike job-wide align_overrides, this drops ONLY the verified bad track/span so the rest
+    of the job remains strictly scored by align_gate.
+    """
+    raw: list[Any] = []
+    for path, key in ((job / "align_overrides.json", "track_exclusions"), (job / "vqa_verdict.json", "track_exclusions")):
+        if not path.is_file():
+            continue
+        try:
+            data = _load_json(path)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            entries = data.get(key)
+            if isinstance(entries, list):
+                raw.extend(entries)
+    cleaned: list[dict[str, Any]] = []
+    seen: set[tuple[str, int | None, int | None]] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("track_id") or item.get("track") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        if not tid or len(reason) < 8:
+            continue
+        f_lo: int | None = None
+        f_hi: int | None = None
+        fr = item.get("frames")
+        if isinstance(fr, (list, tuple)) and len(fr) >= 2:
+            try:
+                f_lo, f_hi = int(fr[0]), int(fr[1])
+            except Exception:
+                f_lo, f_hi = None, None
+        sig = (tid, f_lo, f_hi)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        cleaned.append({
+            "track_id": tid,
+            "frames": [f_lo, f_hi] if (f_lo is not None and f_hi is not None) else None,
+            "type": str(item.get("type") or "fp_exclusion").strip(),
+            "reason": reason,
+        })
+    return cleaned
+
+
+def _is_track_excluded(aid: str, fi: int, exclusions: list[dict[str, Any]]) -> bool:
+    for ex in exclusions:
+        if ex["track_id"] != aid:
+            continue
+        fr = ex.get("frames")
+        if fr is None or (fr[0] <= fi <= fr[1]):
+            return True
+    return False
+
+
+def _is_suspect_close_up_sz(actor: dict[str, Any]) -> bool:
+    """Return True if an actor's extractor head_size wildly contradicts its own avg_bbox width
+    (e.g. close-up profile bbox >= 140px wide while sz <= 35 or bbox_w/sz >= 4.0)."""
+    bb = actor.get("avg_bbox")
+    sz = float(actor.get("avg_size") or 0.0)
+    if not isinstance(bb, (list, tuple)) or len(bb) < 4 or sz <= 0.0:
+        return False
+    bw = abs(float(bb[2]) - float(bb[0]))
+    if bw >= 140.0 and (sz <= 35.0 or (bw / sz) >= 4.0):
+        return True
+    return False
+
+
+def _orig_heads_by_frame(
+    hum: dict[str, Any],
+    canon_h: float = CANON_H,
+    ignore_noisy_bg: bool = True,
+    exclusions: list[dict[str, Any]] | None = None,
+) -> dict[int, list[tuple[float, float, float, str]]]:
     """Return {frame_idx: [(nx, ny, nsize, actor_id), ...]} in normalized [0..1] coords."""
+    excl = exclusions or []
     by_f: dict[int, list[tuple[float, float, float, str]]] = {}
     for shot in hum.get("shots", []):
         for a in shot.get("actors", []):
@@ -82,6 +223,8 @@ def _orig_heads_by_frame(hum: dict[str, Any], canon_h: float = CANON_H, ignore_n
                     fi = int(fk)
                 except ValueError:
                     continue
+                if excl and _is_track_excluded(aid, fi, excl):
+                    continue
                 if not isinstance(rv, (list, tuple)) or len(rv) < 3:
                     continue
                 px, py, sz = float(rv[0]), float(rv[1]), float(rv[2])
@@ -89,21 +232,26 @@ def _orig_heads_by_frame(hum: dict[str, Any], canon_h: float = CANON_H, ignore_n
                 nsz = sz / CANON_W
                 if -0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05:
                     by_f.setdefault(fi, []).append((nx, ny, nsz, aid))
+    for fi in list(by_f.keys()):
+        by_f[fi] = _dedup_frame_heads(by_f[fi])
     return by_f
 
 
 def _match_error(orig: list[tuple[float, float, float, str]],
-                 rend: list[tuple[float, float, float, str]]) -> tuple[int, float, float, list[float]]:
+                 rend: list[tuple[float, float, float, str]],
+                 canon_h: float = CANON_H,
+                 suspect_sz_ids: set[str] | None = None) -> tuple[int, float, float, list[float]]:
     """Greedy nearest-neighbor match in [0..1] frame space.
     Returns (matched_count, mean_dist, max_dist, size_log_errs).
     `rend` elements are (rx, ry, rend_span, name) where rend_span is normalized head-to-hip span.
     """
     if not orig or not rend:
         return 0, 1.0, 1.0, []
+    skip_sz = suspect_sz_ids or set()
     used = set()
     dists = []
     size_log_errs = []
-    for ox, oy, osz, _oid in orig:
+    for ox, oy, osz, oid in orig:
         best_j = -1
         best_d = 9e9
         best_span = 0.0
@@ -118,10 +266,10 @@ def _match_error(orig: list[tuple[float, float, float, str]],
         if best_j >= 0:
             used.add(best_j)
             dists.append(best_d)
-            # In canonical 16:9 coords, expected head-to-hip vertical span ~ 1.75 * (sz / CANON_W) * (CANON_W / CANON_H)
-            # = 1.75 * sz / CANON_H. Check log ratio against baseline 1.75 (calibrated empirically).
-            if osz > 0.02 and best_span > 0.02:
-                exp_span = osz * (CANON_W / CANON_H) * 1.75
+            # In canonical coords, expected head-to-hip vertical span ~ 1.75 * (sz / CANON_W) * (CANON_W / canon_h)
+            # = 1.75 * sz / canon_h. Skip clearly contradictory extractor close-up sz estimates.
+            if oid not in skip_sz and osz > 0.02 and best_span > 0.02:
+                exp_span = osz * (CANON_W / canon_h) * 1.75
                 if exp_span > 0.02:
                     size_log_errs.append(abs(math.log(best_span / exp_span)))
     if not dists:
@@ -327,16 +475,122 @@ def _check_temporal_jitter(rows: list[dict[str, Any]], shot_starts: set[int]) ->
     }
 
 
+def _check_build_antipatterns(job: Path) -> dict[str, Any]:
+    """Lightweight static scan of build.py for known high-impact modeling anti-patterns.
+
+    Flags:
+    - const_bg_yaw: multiple background specs stamped with constant yaw_const / constant _apply_curves facing
+    - bg_idle_ungrounded: background actors using idle arm template (e.g. _arm_pose_bg_idle) without floor_z/ray_to_floor grounding
+    - static_raised_local_limbs: local_limbs(...) calls with static tuple forearm z > 0.0 (verify arms are truly raised above table)
+    - clamped_size_bounds: manual tight size_bounds=(...) clamping that can distort depth & logErr
+    """
+    build_py = job / "build.py"
+    if not build_py.exists():
+        return {"checked": False, "warnings": [], "suspect": False}
+    try:
+        text = build_py.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return {"checked": False, "warnings": [], "suspect": False}
+
+    warnings: list[dict[str, Any]] = []
+
+    # 1. Constant yaw overwrite for background actors
+    const_yaw_hits = re.findall(r"body_pts\s*=\s*\[\s*\([^,]+,\s*yaw_const\s*\)\s*,\s*\([^,]+,\s*yaw_const\s*\)\s*\]", text)
+    bg_spec_yaws = re.findall(r'\(\s*["\']bg_[^"\']+["\']\s*,\s*["\'][^"\']+["\']\s*,\s*\d+\s*,\s*\d+\s*,\s*\([^)]+\)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)', text)
+    front_yaws = [float(y) for y in bg_spec_yaws if abs(float(y)) <= 45.0]
+    if const_yaw_hits or len(front_yaws) >= 3:
+        warnings.append({
+            "kind": "const_bg_yaw",
+            "count": max(len(const_yaw_hits), len(front_yaws)),
+            "msg": f"build.py 对 {max(len(const_yaw_hits), len(front_yaws))} 个背景角色写入常量朝向(易致全员正对镜头白面罩)",
+        })
+
+    # 2. Background idle arm template without shared floor grounding
+    uses_bg_idle = bool(re.search(r"_arm_pose_bg_idle", text))
+    has_ground_clamp = bool(re.search(r"ray_to_floor\s*\(|floor_z\s*\+\s*0\.93", text))
+    if uses_bg_idle and not has_ground_clamp:
+        warnings.append({
+            "kind": "bg_idle_ungrounded",
+            "count": 1,
+            "msg": "build.py 背景角色使用 _arm_pose_bg_idle 站桩模板且未见 floor_z/ray_to_floor 统一接地(易悬空贴墙)",
+        })
+
+    # 3. Static local_limbs calls with raised forearm z > 0.0 (match balanced parens across multi-line calls)
+    raised_hits = 0
+    for m in re.finditer(r"local_limbs\s*\(", text):
+        start = m.end() - 1
+        depth = 0
+        end = start
+        while end < len(text) and end - start < 400:
+            ch = text[end]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            end += 1
+        block = text[start : end + 1]
+        if re.search(r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*0?\.[0-9]*[1-9]\d*\s*\)", block):
+            raised_hits += 1
+    if raised_hits > 0:
+        warnings.append({
+            "kind": "static_raised_local_limbs",
+            "count": raised_hits,
+            "msg": f"build.py 存在 {raised_hits} 处静态 local_limbs 抬臂向量(forearm z>0)，请核对原片手臂是否在桌面/画框上方",
+        })
+
+    # 4. Multiple manual size_bounds clamps on tracks
+    sb_hits = re.findall(r"size_bounds\s*=\s*\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*\)", text)
+    if len(sb_hits) >= 3:
+        warnings.append({
+            "kind": "clamped_size_bounds",
+            "count": len(sb_hits),
+            "msg": f"build.py 存在 {len(sb_hits)} 处手动 size_bounds 夹紧(可能拉偏估距深度与 logErr)",
+        })
+
+    # 5. Reversed L/R arm X-axis sign in standing_limbs(...) (causes arms folding inward across belly/groin)
+    inv_arm_hits = 0
+    for m in re.finditer(r"standing_limbs\s*\(", text):
+        start = m.end() - 1
+        depth = 0
+        end = start
+        while end < len(text) and end - start < 400:
+            ch = text[end]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            end += 1
+        block = text[start : end + 1]
+        mr = re.search(r"\bar\s*=\s*\(\s*([+-]?\d+(?:\.\d+)?)\s*,", block)
+        ml = re.search(r"\bal\s*=\s*\(\s*([+-]?\d+(?:\.\d+)?)\s*,", block)
+        if mr and ml and float(mr.group(1)) >= 0.08 and float(ml.group(1)) <= -0.08:
+            inv_arm_hits += 1
+    if inv_arm_hits > 0:
+        warnings.append({
+            "kind": "inverted_arm_x_sign",
+            "count": inv_arm_hits,
+            "critical": True,
+            "msg": f"build.py 存在 {inv_arm_hits} 处 standing_limbs 左右手臂 X 轴符号写反(ar.x>=+0.08 且 al.x<=-0.08，导致双臂斜插腹前)",
+        })
+
+    return {
+        "checked": True,
+        "warnings": warnings,
+        "suspect": bool(warnings),
+    }
+
+
 def evaluate_job(job: Path) -> dict[str, Any]:
     """Evaluate one job strictly read-only."""
     aud_path = job / "audit.json"
     hum_path = job / "_local_humans.json"
     build_path = job / "build.py"
 
-    uses_local_humans = False
-    if build_path.exists():
-        btxt = build_path.read_text(encoding="utf-8", errors="ignore")
-        uses_local_humans = "_local_humans.json" in btxt
+    uses_local_humans = _build_loads_local_humans(build_path)
 
     if not aud_path.exists():
         return dict(job=job.name, status="MISSING_AUDIT", uses_local_humans=uses_local_humans)
@@ -351,6 +605,16 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     frames_data = _load_json(frames_path)
     rows = frames_data.get("rows", []) if isinstance(frames_data, dict) else []
     hum = _load_json(hum_path)
+    canon_h = CANON_H
+    _src_p = job / "source.json"
+    if _src_p.exists():
+        try:
+            _sd = _load_json(_src_p)
+            _sw, _sh = float(_sd.get("width") or 0), float(_sd.get("height") or 0)
+            if _sw > 0 and _sh > 0:
+                canon_h = CANON_W * _sh / _sw
+        except Exception:
+            pass
     ignored_noisy_bg_actors = sum(
         1 for shot in hum.get("shots", []) for a in shot.get("actors", []) if _is_noisy_bg_actor(a)
     )
@@ -359,7 +623,14 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         for shot in hum.get("shots", [])
         if sum(1 for a in shot.get("actors", []) if not _is_noisy_bg_actor(a)) >= 3
     ]
-    orig_by_f = _orig_heads_by_frame(hum, ignore_noisy_bg=True)
+    track_exclusions = _load_track_exclusions(job)
+    suspect_sz_ids: set[str] = {
+        str(a.get("id", "?"))
+        for shot in hum.get("shots", [])
+        for a in shot.get("actors", [])
+        if _is_suspect_close_up_sz(a)
+    }
+    orig_by_f = _orig_heads_by_frame(hum, canon_h=canon_h, ignore_noisy_bg=True, exclusions=track_exclusions)
 
     total_frames = len(rows)
     frames_with_orig = 0
@@ -377,13 +648,16 @@ def evaluate_job(job: Path) -> dict[str, Any]:
     orig_yaw_by_f: dict[int, list[tuple[float, float, float]]] = {}
     for shot in hum.get("shots", []):
         for a in shot.get("actors", []):
+            aid_y = str(a.get("id", "?"))
             for fk, rv in a.get("rows", {}).items():
                 try:
                     fi_y = int(fk)
                 except ValueError:
                     continue
+                if track_exclusions and _is_track_excluded(aid_y, fi_y, track_exclusions):
+                    continue
                 if isinstance(rv, (list, tuple)) and len(rv) >= 4:
-                    px, py, byaw = float(rv[0]) / CANON_W, float(rv[1]) / CANON_H, float(rv[3])
+                    px, py, byaw = float(rv[0]) / CANON_W, float(rv[1]) / canon_h, float(rv[3])
                     byaw = ((byaw + 180.0) % 360.0) - 180.0
                     orig_yaw_by_f.setdefault(fi_y, []).append((px, py, byaw))
     facing_checked = 0
@@ -437,7 +711,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         if n_o >= 2 and n_r <= n_o - 2:
             severe_missing_frames += 1
 
-        _, mean_d, max_d, s_errs = _match_error(orig, rend)
+        _, mean_d, max_d, s_errs = _match_error(orig, rend, canon_h=canon_h, suspect_sz_ids=suspect_sz_ids)
         if n_r > 0:
             dist_samples.append(mean_d)
         if mean_d > 0.14 and n_r > 0:
@@ -556,6 +830,7 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         except Exception:
             pass
     temporal_jitter_check = _check_temporal_jitter(rows, shot_starts_set)
+    build_antipatterns = _check_build_antipatterns(job)
 
     # Classification with auditable override whitelist (source video visual > flawed JSON)
     overrides = _load_overrides(job)
@@ -581,6 +856,9 @@ def evaluate_job(job: Path) -> dict[str, Any]:
 
     if cam_check["suspect"]:
         _apply_critical(("camera", "camera_transpose"), f"相机矩阵疑似未转置(最大摇移={cam_check['max_span']:.1f}°)")
+    for _w in build_antipatterns.get("warnings", []):
+        if _w.get("critical"):
+            _apply_critical(("arm_sign", "build_lint"), f"[BUILD_LINT:{_w['kind']}] {_w['msg']}")
     if facing_check["suspect"]:
         _apply_critical(("facing", "body_yaw"), f"人物正背朝向疑似反转180°={facing_flipped}/{facing_checked}({facing_flip_ratio*100:.0f}%)")
     if roll_check["suspect"]:
@@ -626,6 +904,10 @@ def evaluate_job(job: Path) -> dict[str, Any]:
             if not uses_local_humans and any_miss_ratio >= 0.25:
                 severity = "WARN"
                 reasons.append(f"未绑定_local_humans且缺人{any_miss_ratio*100:.0f}%")
+            if build_antipatterns["suspect"]:
+                severity = "WARN"
+                for w in build_antipatterns["warnings"]:
+                    reasons.append(f"[BUILD_LINT:{w['kind']}] {w['msg']}")
 
     return dict(
         job=job.name,
@@ -635,10 +917,13 @@ def evaluate_job(job: Path) -> dict[str, Any]:
         multi_person_shots=multi_person_shots,
         multi_person_authority="gemini_visual_primary" if multi_person_shots else "standard",
         applied_overrides=applied_overrides,
+        applied_track_exclusions=track_exclusions,
+        suspect_sz_actors=sorted(suspect_sz_ids),
         camera_check=cam_check,
         facing_check=facing_check,
         roll_check=roll_check,
         temporal_jitter_check=temporal_jitter_check,
+        build_antipatterns=build_antipatterns,
         total_frames=total_frames,
         frames_with_orig=frames_with_orig,
         zero_vis_frames=zero_vis_frames,

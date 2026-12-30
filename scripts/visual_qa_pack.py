@@ -94,7 +94,16 @@ def build_vqa_pack(job: Path, tile_w: int = 420, slow_sec: float = 0.4, fast_sec
         fps = float(n) / max(1e-6, float(d))
     else:
         fps = float(fps_raw)
-    starts = [int(x) for x in src.get("starts", [0])]
+    shots_path = job / "shots.json"
+    shots_data = json.loads(shots_path.read_text(encoding="utf-8-sig")) if shots_path.exists() else None
+    if isinstance(shots_data, list) and shots_data and isinstance(shots_data[0], dict):
+        shot_ranges = [(int(sh["start"]), int(sh["end"])) for sh in shots_data]
+    elif isinstance(shots_data, dict) and shots_data.get("shots"):
+        shot_ranges = [(int(sh["start"]), int(sh["end"])) for sh in shots_data["shots"]]
+    else:
+        starts = [int(x) for x in src.get("starts", [0])]
+        ends = starts[1:] + [num_frames]
+        shot_ranges = [(lo, max(lo, end_excl - 1)) for lo, end_excl in zip(starts, ends)]
     cam_path = job / "_local_camera.json"
     cam_shots: dict[int, dict[str, Any]] = {}
     if cam_path.exists():
@@ -102,7 +111,6 @@ def build_vqa_pack(job: Path, tile_w: int = 420, slow_sec: float = 0.4, fast_sec
         for idx, sh in enumerate(cj.get("shots", [])):
             cam_shots[int(sh.get("index", idx))] = sh
 
-    ends = starts[1:] + [num_frames]
     folder = job / aud["folder"]
     folder.mkdir(parents=True, exist_ok=True)
     preview_mp4 = job / "preview" / "完整上下对比_低画质.mp4"
@@ -112,8 +120,8 @@ def build_vqa_pack(job: Path, tile_w: int = 420, slow_sec: float = 0.4, fast_sec
 
     sheets: list[dict[str, Any]] = []
     try:
-        for s_idx, (lo, end_excl) in enumerate(zip(starts, ends)):
-            hi = max(lo, end_excl - 1)
+        for s_idx, (lo, hi) in enumerate(shot_ranges):
+            hi = max(lo, hi)
             csh = cam_shots.get(s_idx, {})
             yaw_span = float(csh.get("yaw_span_deg", 0.0) or 0.0)
             pitch_span = float(csh.get("pitch_span_deg", 0.0) or 0.0)
@@ -207,6 +215,16 @@ def build_vqa_pack(job: Path, tile_w: int = 420, slow_sec: float = 0.4, fast_sec
         audit_sha256=aud_sha,
         overall_passed=False,
         scores=dict(motion=0, framing=0, camera=0, physics=0),
+        checklist=dict(
+            arms_natural=False,
+            no_floating_props=False,
+            bg_not_flat_gray=False,
+            crowd_facing_ok=False,
+            no_actor_clipping=False,
+            pan_3seg_ok=False,
+        ),
+        track_exclusions=[],
+        collision_waivers=[],
         summary="",
         findings=[],
         shots=[

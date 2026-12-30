@@ -66,7 +66,7 @@ def _call_vlm(endpoint: str, model: str, user_text: str, image_b64: str, timeout
         "model": model,
         "temperature": 0.05,
         "max_tokens": max_tokens,
-        "reasoning_effort": "low",
+        "reasoning_effort": "none",
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -354,12 +354,14 @@ def _dedup_world_stationary_fragments(
     core_w: float,
     core_h: float,
     f_cam: float,
-    merge_ang_deg: float = 2.4,
+    merge_ang_deg: float = 1.5,
+    max_overlap_frames: int = 2,
 ) -> tuple[list[dict], int]:
-    """Merge broken stationary crowd fragments that project to the same 3D world ray (<= merge_ang_deg).
+    """Merge temporally disjoint broken stationary crowd fragments projecting to the same 3D world ray.
 
-    Prevents a single stationary spectator whose track broke during a pan from being duplicated into
-    2-3 simultaneous phantom mannequins in build.py.
+    STRICT TEMPORAL-OVERLAP GUARD: Two tracks that co-exist in >= 3 frames are two distinct real
+    shoulder-to-shoulder neighbors and are NEVER merged. Only disjoint broken fragments (overlap <= 2)
+    within <= 1.5 deg are merged into the primary track.
     """
     if not cam_mats or len(actors) < 2:
         return actors, 0
@@ -395,6 +397,7 @@ def _dedup_world_stationary_fragments(
     for a in ordered:
         is_stat = bool(a.get("stationary", not a.get("walking", False))) and not bool(a.get("walking", False))
         r_cur = _med_world_ray(a) if is_stat else None
+        a_keys = set((a.get("rows") or {}).keys())
         if is_stat and r_cur is not None:
             matched_idx = None
             best_dot = cos_thresh
@@ -403,12 +406,14 @@ def _dedup_world_stationary_fragments(
                     continue
                 if not (bool(ka.get("stationary", not ka.get("walking", False))) and not bool(ka.get("walking", False))):
                     continue
+                # Never merge two real neighbors who co-exist simultaneously in >= 3 frames
+                if len(a_keys & set((ka.get("rows") or {}).keys())) > max_overlap_frames:
+                    continue
                 dot = float(np.dot(r_cur, kr))
                 if dot >= best_dot:
                     best_dot = dot
                     matched_idx = idx
             if matched_idx is not None:
-                # Merge non-overlapping rows into the kept track and drop the duplicate fragment
                 ka = kept[matched_idx]
                 k_rows = ka["rows"]
                 for fk, rv in (a.get("rows") or {}).items():
@@ -422,6 +427,91 @@ def _dedup_world_stationary_fragments(
         kept.append(a)
         kept_rays.append(r_cur)
     return kept, merged_cnt
+
+
+def _normalize_qwen4_head_y(actors: list[dict], core_h: float) -> int:
+    """Shift Qwen4 body-center y up to head/shoulder level when avg_bbox is a tall full-body box."""
+    adjusted = 0
+    for qa in actors:
+        bb = qa.get("avg_bbox")
+        rows = qa.get("rows") or {}
+        if not isinstance(bb, (list, tuple)) or len(bb) < 4 or not rows:
+            continue
+        y1, y2 = float(bb[1]), float(bb[3])
+        bh = y2 - y1
+        asz = max(4.0, float(qa.get("avg_size") or 0.0))
+        if bh < max(40.0, asz * 2.2):
+            continue
+        med_y = float(np.median([float(r[1]) for r in rows.values() if isinstance(r, list) and len(r) >= 3]))
+        rel_y = (med_y - y1) / max(1.0, bh)
+        if rel_y > 0.36:
+            target_y = y1 + min(0.22 * bh, max(0.55 * asz, 0.14 * bh))
+            dy = med_y - target_y
+            if dy > 6.0:
+                for r in rows.values():
+                    if isinstance(r, list) and len(r) >= 3:
+                        r[1] = round(max(0.0, min(core_h, float(r[1]) - dy)), 2)
+                adjusted += 1
+    return adjusted
+
+
+def _suppress_cross_source_duplicates(actors: list[dict], yolo_count: int) -> tuple[list[dict], int]:
+    """Suppress unmatched Qwen4 (s*_q*) ghost duplicates overlapping YOLO (s*_a*) tracks and tiny short fragments."""
+    if yolo_count <= 0 or len(actors) <= yolo_count:
+        return actors, 0
+    yolos = actors[:yolo_count]
+    kept = list(yolos)
+    dropped = 0
+    for qa in actors[yolo_count:]:
+        q_act = qa.get("active") or [0, 0]
+        q_lo, q_hi = int(q_act[0]), int(q_act[1])
+        q_dur = max(1, q_hi - q_lo + 1)
+        q_sz = float(qa.get("avg_size") or 0.0)
+        q_bb = qa.get("avg_bbox")
+        q_rows = qa.get("rows") or {}
+        # Drop tiny isolated short-lived fragments (e.g. hand/hair false positives)
+        if q_sz < 32.0 and q_dur < 8:
+            dropped += 1
+            continue
+        is_dup = False
+        for ya in yolos:
+            y_act = ya.get("active") or [0, 0]
+            ov_lo = max(q_lo, int(y_act[0]))
+            ov_hi = min(q_hi, int(y_act[1]))
+            ov = ov_hi - ov_lo + 1
+            if ov <= 0:
+                continue
+            ov_ratio = ov / max(1, min(q_dur, int(y_act[1]) - int(y_act[0]) + 1))
+            y_bb = ya.get("avg_bbox")
+            iou = _bbox_iou(q_bb, y_bb)
+            if iou >= 0.25 and ov_ratio >= 0.35:
+                is_dup = True
+                break
+            # Check torso/head column overlap across shared frames
+            y_rows = ya.get("rows") or {}
+            probe_fs = sorted({ov_lo, ov_lo + ov // 3, ov_lo + (2 * ov) // 3, ov_hi})
+            hits = 0
+            checked = 0
+            for pf in probe_fs:
+                qr = q_rows.get(str(pf))
+                yr = y_rows.get(str(pf))
+                if not (qr and yr):
+                    continue
+                checked += 1
+                dx = abs(float(qr[0]) - float(yr[0]))
+                dy = abs(float(qr[1]) - float(yr[1]))
+                max_sz = max(6.0, float(qr[2]), float(yr[2]))
+                # Same vertical column within torso height (handles head vs body-center offsets)
+                if dx < max_sz * 0.85 and dy < max_sz * 2.6:
+                    hits += 1
+            if checked > 0 and (hits / checked) >= 0.50 and ov_ratio >= 0.35:
+                is_dup = True
+                break
+        if is_dup:
+            dropped += 1
+        else:
+            kept.append(qa)
+    return kept, dropped
 
 
 def _stabilize_distant_actor_yaws(
@@ -933,7 +1023,12 @@ def main() -> int:
                     qa_new = dict(qa)
                     qa_new["id"] = f"s{si}_q{len(merged)}"
                     merged.append(qa_new)
+            yolo_cnt = len(yolo_shots[si])
             actors = merged
+            n_hy = _normalize_qwen4_head_y(actors[yolo_cnt:], core_h)
+            actors, n_xdup = _suppress_cross_source_duplicates(actors, yolo_cnt)
+            if n_hy or n_xdup:
+                print(f"     Shot {si} cross-source cleanup: head_y_adj={n_hy}, xdup_dropped={n_xdup}", flush=True)
         n_cal = _calibrate_actors_with_depthpro2(job, si, actors, core_w, core_h, cam_f)
         n_mov = _detect_world_moving_actors(actors, cam_mats, core_w, core_h, cam_f, fps)
         actors, n_dedup = _dedup_world_stationary_fragments(actors, cam_mats, core_w, core_h, cam_f)

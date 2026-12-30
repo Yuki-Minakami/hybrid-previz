@@ -309,6 +309,48 @@ def cmd_final(job: Path, lock_dir: Path, workers: int, w, quality, package_final
     print(f"CANDIDATE_READY {job.name} | size={cand.stat().st_size/1024/1024:.1f}MB | archive_sha256={w.digest(cand)}", flush=True)
 
 
+def _verify_delivery_hard_gates(job: Path):
+    """Enforce upgraded Route 1 hard gates before copying any deliverable ZIP."""
+    scripts_root = str(Path(__file__).resolve().parent)
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    import align_gate
+    import precheck_gate
+
+    ok, rep = align_gate.gate_job(job)
+    if not rep.get("uses_local_humans", False) and rep.get("frames_with_orig", 0) > 0:
+        raise RuntimeError(f"PUBLISH_BLOCKED {job.name}: build.py does NOT load _local_humans.json in code")
+    if not ok:
+        raise RuntimeError(f"PUBLISH_BLOCKED {job.name}: align_gate {rep.get('status')} reasons={rep.get('reasons')}")
+
+    clips = precheck_gate.check_persistent_clipping(job, min_frames=15)
+    if clips:
+        verdict_p = job / "vqa_verdict.json"
+        waivers = []
+        if verdict_p.is_file():
+            try:
+                vdata = json.loads(verdict_p.read_text(encoding="utf-8-sig"))
+                for wv in (vdata.get("collision_waivers") or []):
+                    if isinstance(wv, dict) and wv.get("pair") and len(str(wv.get("reason", "")).strip()) >= 12:
+                        waivers.append(str(wv["pair"]).strip().lower())
+            except Exception:
+                pass
+        unwaived = [c for c in clips if not any(p in c["pair"].lower() for p in waivers)]
+        if unwaived:
+            raise RuntimeError(
+                f"PUBLISH_BLOCKED {job.name}: {len(unwaived)} unwaived persistent (>=15f) actor-actor BVHTree collisions "
+                f"(top={unwaived[:2]})"
+            )
+
+    verdict_p = job / "vqa_verdict.json"
+    if not verdict_p.is_file():
+        raise RuntimeError(f"PUBLISH_BLOCKED {job.name}: missing vqa_verdict.json")
+    vdata = json.loads(verdict_p.read_text(encoding="utf-8-sig"))
+    rev = str(vdata.get("reviewer", "")).strip().lower()
+    if not rev or rev.startswith(("pending", "auto", "script", "fake", "bypass", "user-verified", "user-approved", "self-probe", "manual")):
+        raise RuntimeError(f"PUBLISH_BLOCKED {job.name}: non-blind reviewer='{vdata.get('reviewer')}'")
+
+
 def cmd_publish(job: Path, delivery_root: Path, w, quality):
     cand = job / "candidate.zip"
     assert cand.is_file(), f"Missing {cand}"
@@ -316,6 +358,7 @@ def cmd_publish(job: Path, delivery_root: Path, w, quality):
     assert fin.get("passed") is True and fin.get("archive_sha256") == w.digest(cand), "final.json mismatch"
     assert w.proof(job, fin), "final.json proof failed"
     verify_three_reviews(job, w, quality)
+    _verify_delivery_hard_gates(job)
     delivery_root.mkdir(parents=True, exist_ok=True)
     dest = delivery_root / f"{job.name}_正式交付.zip"
     if dest.exists() and w.digest(dest) != w.digest(cand):

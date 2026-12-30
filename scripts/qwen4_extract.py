@@ -210,13 +210,69 @@ def _lift_background_objects_3d(
     return bg_objs, obstacles_3d
 
 
+def _lift_linear_landmarks_3d(
+    linear_landmarks: list[dict],
+    depth_entries: list[tuple[int, np.ndarray, float]],
+    cam_mats: list | None,
+    core_h: float,
+) -> list[dict]:
+    """Lift Qwen4 2D polyline landmarks (guardrails, road edges, curbs, wall bases) into metric 3D polylines."""
+    if not linear_landmarks or not depth_entries:
+        return linear_landmarks
+
+    for lm in linear_landmarks:
+        if not isinstance(lm, dict):
+            continue
+        pts_px = lm.get("points_px")
+        if not isinstance(pts_px, list) or len(pts_px) < 2:
+            continue
+        f_req = lm.get("frame_idx")
+        if isinstance(f_req, (int, float)):
+            fr, dmap, f_px = min(depth_entries, key=lambda e: abs(e[0] - int(f_req)))
+        else:
+            fr, dmap, f_px = depth_entries[len(depth_entries) // 2]
+        dh, dw = dmap.shape[:2]
+        pts_3d = []
+        pts_norm = []
+        for pt in pts_px:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                continue
+            try:
+                px, py = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError):
+                continue
+            pts_norm.append([round(px / CORE_W, 4), round(py / max(1.0, core_h), 4)])
+            ix = int(np.clip(px * dw / CORE_W, 0, dw - 1))
+            iy = int(np.clip(py * dh / core_h, 0, dh - 1))
+            patch = dmap[max(0, iy - 3):min(dh, iy + 4), max(0, ix - 3):min(dw, ix + 4)]
+            fin = patch[np.isfinite(patch) & (patch > 0.3) & (patch < 150.0)]
+            if fin.size < 2:
+                continue
+            dep_m = float(np.median(fin))
+            ray_cam = np.array([(px - CORE_W * 0.5) / f_px, (core_h * 0.5 - py) / f_px, -1.0], dtype=float)
+            if cam_mats and 0 <= fr < len(cam_mats):
+                M = np.array(cam_mats[fr], dtype=float)
+                op = ROOT_CAMERA_BASIS @ M @ SIGN
+                wpt = op @ (ray_cam * dep_m)
+            else:
+                wpt = np.array([ray_cam[0] * dep_m, dep_m, ray_cam[1] * dep_m], dtype=float)
+            pts_3d.append([round(float(wpt[0]), 2), round(float(wpt[1]), 2), round(float(wpt[2]), 2)])
+        lm["lifted_frame"] = fr
+        if pts_norm:
+            lm["points_norm"] = pts_norm
+        if len(pts_3d) >= 2:
+            lm["points_world_xyz_m"] = pts_3d
+    return linear_landmarks
+
+
 SYSTEM_PROMPT = """You are a senior 3D previz / layout & environment supervisor analyzing film source frames for Blender blockout reconstruction.
 Output ONLY a valid JSON object (no markdown commentary outside JSON).
 Give EQUAL priority to accurate 3D BACKGROUND ARCHITECTURE / ENVIRONMENT and ACTORS:
 1. Background geometry & negative space: list EVERY major background structure (tents, tables, chairs, vehicles, guardrails, retaining walls/slopes, buildings, roads, sea, trees) with its exact 2D bbox_px [x0,y0,x1,y1] in the 432px grid, geometric primitive shape (gable_tent|box|sloped_plane|slender_tree|low_shrub|box_van|guardrail|flat_plane), and whether it is a solid_obstacle that actors must NOT clip into.
-2. Open zones & vegetation discipline: explicitly list open_zones (open sky, sea, clear road) where NO invented walls, billboards, or oversized green tree blobs may be placed, and specify vegetation_style (none|sparse_slender|low_shrubs|moderate_trees|dense_forest) + exact side placement.
-3. Actors & props: separate lead/interactive actors from cohesive crowd queues; always specify prop_interactions ({prop, owner, hand, attach_mode}); impose NO upper count limit.
-4. Large pans (|yaw| > 10 deg): anchor background structures across start + mid + end frames.
+2. Linear landmarks (CRITICAL for roads, guardrails, curbs, coastlines, retaining-wall bases): NEVER approximate bent or multi-segment roads/guardrails as a single circular arc! Trace their exact 2D polyline `points_px` (4 to 8 ordered [x, y] vertices in the 432px grid) explicitly capturing every visible bend, elbow, corner, or slope change.
+3. Open zones & vegetation discipline: explicitly list open_zones (open sky, sea, clear road) where NO invented walls, billboards, or oversized green tree blobs may be placed, and specify vegetation_style (none|sparse_slender|low_shrubs|moderate_trees|dense_forest) + exact side placement.
+4. Actors & props: separate lead/interactive actors from cohesive crowd queues; always specify prop_interactions ({prop, owner, hand, attach_mode}); impose NO upper count limit.
+5. Large pans (|yaw| > 10 deg): anchor background structures across start + mid + end frames.
 Use concise, concrete values. All ratios in [0, 1]."""
 
 
@@ -310,6 +366,8 @@ def main() -> int:
             '"background_objects": [{"name": str, "category": "tent|table|chair|vehicle|wall|slope|guardrail|road|tree|building|sea|sky|prop", '
             '"shape": "gable_tent|box|sloped_plane|slender_tree|low_shrub|box_van|guardrail|flat_plane", '
             '"frame_idx": int, "bbox_px": [x0, y0, x1, y1], "solid_obstacle": bool, "note": str}], '
+            '"linear_landmarks": [{"name": str, "kind": "guardrail|road_edge|curb|wall_base|coastline|fence", '
+            '"frame_idx": int, "points_px": [[x, y], ...], "has_bend": bool, "note": str}], '
             '"key_landmarks": [{"name": str, "x_px": int, "y_px": int, "depth_tier": "near|mid|far", "note": str}], '
             '"actor_groups": [{"group": str, "faction_color": str, "approx_count": int, "depth_tier": "near|mid|far", "facing": str, "action": str, "x_range_norm": [float, float], "y_foot_norm": float, "likely_missed_by_yolo": bool}], '
             '"prop_interactions": [{"prop": str, "owner": str, "hand": "L|R|both|between_actors", "attach_mode": "hold|carry|stretch_between", "visible_frames": str}], '
@@ -325,11 +383,13 @@ def main() -> int:
             parsed["end"] = hi
             parsed["yolo_track_count"] = yolo_count
 
-            # Lift Qwen4 2D background_objects into true metric 3D using Depth Pro 2!
+            # Lift Qwen4 2D background_objects & linear_landmarks polylines into true metric 3D using Depth Pro 2!
             depth_entries = _load_shot_metric_depths(job, si)
             bg_objs = parsed.get("background_objects") or []
             lifted_objs, obstacles_3d = _lift_background_objects_3d(bg_objs, depth_entries, cam_mats, core_h)
+            lin_lms = _lift_linear_landmarks_3d(parsed.get("linear_landmarks") or [], depth_entries, cam_mats, core_h)
             parsed["background_objects"] = lifted_objs
+            parsed["linear_landmarks"] = lin_lms
             parsed["obstacles_3d"] = obstacles_3d
             parsed["depth_pro_2_lifted"] = bool(depth_entries)
 
